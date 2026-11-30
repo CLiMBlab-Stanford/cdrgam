@@ -33,6 +33,7 @@ jobs:
           extra-packages: |
             any::pkgdown
             any::rcmdcheck
+            local::.
           needs: check
       - name: Run the complete package check
         run: rcmdcheck::rcmdcheck(args = c('--no-manual', '--no-build-vignettes'), build_args = c('--no-manual', '--no-build-vignettes'), error_on = 'warning')

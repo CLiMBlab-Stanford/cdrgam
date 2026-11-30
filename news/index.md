@@ -1,5 +1,19 @@
 # Changelog
 
+## cdrgam 0.5.1
+
+- [`summary()`](https://rdrr.io/r/base/summary.html) of a block or
+  sparse fit no longer crashes R in a random-effect test that integrates
+  out other random terms. The test forms its dense correction only for
+  the coefficients coupled to those terms. When that correction would
+  exceed a quarter of the available memory, the term’s test status
+  reports that it was not computed and how much memory it needs, and the
+  other tests are still reported;
+  [`test_effect()`](https://climblab.org/cdrgam/reference/test_effect.md)
+  stops with the same reason. Whether a large model’s summary includes
+  these tests therefore depends on the memory available when it is
+  computed.
+
 ## cdrgam 0.5.0
 
 - [`methods_facts()`](https://climblab.org/cdrgam/reference/methods_facts.md)

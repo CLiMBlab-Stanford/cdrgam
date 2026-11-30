@@ -157,6 +157,21 @@ for (grouped_summary in grouped_tables) {
     )
 }
 
+# A random-effect test that integrates out other random terms, here x|subject
+# with s(subject), is left uncomputed with that reason when its dense blocks
+# exceed the memory budget; the other tests are still reported.
+limited <- local({
+    previous <- options(cdrgam.memory_limit_bytes=1)
+    on.exit(options(previous))
+    summary(cdrgam.fit(grouped_design, backend='sparse', method='REML'))$s.table
+})
+limited_status <- unname(attr(limited, 'test.status'))
+stopifnot(
+    identical(limited_status[1:2], c('Wood (2013b) random effect', 'Wood (2013)')),
+    startsWith(limited_status[[3L]], 'not computed: the random-effect test needs about'),
+    is.na(limited[3L, 'p-value']), all(is.finite(limited[1:2, 'p-value']))
+)
+
 # The random-effect port gives mgcv's p-value when it is not negligible:
 # refitting with a weak subject effect keeps the statistic moderate.
 weak <- grouped_responses

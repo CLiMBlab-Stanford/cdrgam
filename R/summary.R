@@ -615,6 +615,26 @@
 #   Ve_TT = Vp_T. (G + G_.I S_I^+ G_I.) Vp_.T / sig2.
 # Each test therefore costs one sparse Cholesky factorization and one solve
 # per tested coefficient.
+# Stops with class cdrgam_test_unavailable when the dense matrices of the
+# random-effect test, `coupled` rows of the kept coefficients and `removed`
+# integrated coefficients, exceed a quarter of the available memory or the
+# size of an R matrix.
+.cdrgam_random_test_check_size <- function(coupled, removed) {
+    entries <- c(as.double(coupled)^2, as.double(removed)^2,
+        as.double(coupled) * removed)
+    bytes <- 8 * 3 * sum(entries)
+    available <- .cdrgam_memory_availability()$available_bytes
+    budget <- if (length(available) == 1L && is.finite(available)) {
+        0.25 * available
+    } else Inf
+    if (max(entries) <= .Machine$integer.max && bytes <= budget) return(invisible(NULL))
+    stop(structure(class=c('cdrgam_test_unavailable', 'error', 'condition'), list(
+        message=paste0('not computed: the random-effect test needs about ',
+            format(bytes / 2^30, digits=3), ' GiB, more than the memory available'),
+        call=NULL
+    )))
+}
+
 .cdrgam_random_effect_test <- function(object, random, m, residual_df,
         random_smooths=.cdrgam_random_smooths(object)) {
     gram <- random$gram
@@ -668,6 +688,13 @@
     } else {
         kept <- which(!integrated)
         removed <- which(integrated)
+        coupling <- gram[, removed, drop=FALSE]
+        # Integrating out the other random terms adds a dense block on the
+        # kept coefficients they are coupled to. Only those rows are formed,
+        # and a block too large for memory leaves the test uncomputed.
+        coupling_kept <- methods::as(coupling[kept, , drop=FALSE], 'CsparseMatrix')
+        coupled <- sort(unique(coupling_kept@i + 1L))
+        .cdrgam_random_test_check_size(length(coupled), length(removed))
         penalty2 <- as.matrix(random_penalty[removed, removed, drop=FALSE])
         if (max(abs(penalty2 - diag(diag(penalty2), nrow(penalty2)))) == 0) {
             values <- diag(penalty2)
@@ -681,10 +708,13 @@
                 (ifelse(positive, 1 / decomposition$values, 0) *
                     t(decomposition$vectors))
         }
-        coupling <- gram[, removed, drop=FALSE]
-        marginal <- gram[kept, kept, drop=FALSE] +
-            coupling[kept, , drop=FALSE] %*% inverse %*%
-                Matrix::t(coupling[kept, , drop=FALSE]) +
+        coupled_rows <- coupling_kept[coupled, , drop=FALSE]
+        update <- as.matrix(coupled_rows %*% inverse %*% Matrix::t(coupled_rows))
+        correction <- Matrix::sparseMatrix(
+            i=rep(coupled, times=length(coupled)), j=rep(coupled, each=length(coupled)),
+            x=as.vector(update), dims=c(length(kept), length(kept))
+        )
+        marginal <- gram[kept, kept, drop=FALSE] + correction +
             fixed_penalty[kept, kept, drop=FALSE]
         local <- match(target, kept)
         block <- .cdrgam_spd_inverse_block(marginal, local, local)
@@ -771,9 +801,13 @@
             if (is.null(random_smooths)) {
                 random_smooths <- .cdrgam_random_smooths(object)
             }
-            test <- .cdrgam_random_effect_test(
+            test <- tryCatch(.cdrgam_random_effect_test(
                 object, structure$random, i, reference_df, random_smooths
-            )
+            ), cdrgam_test_unavailable=function(condition) conditionMessage(condition))
+            if (is.character(test)) {
+                test_status[[i]] <- test
+                next
+            }
             status <- 'Wood (2013b) random effect'
         } else {
             indices <- smooth$first.para:smooth$last.para

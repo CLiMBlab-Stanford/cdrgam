@@ -60,6 +60,7 @@ methods_facts <- function(
     criterion_citations <- switch(resolved,
         REML=, ML=if (special) 'wood2016smoothing' else 'wood2011fast',
         fREML='wood2015bam',
+        NCV=, QNCV='wood2026neighbourhood',
         'wood2017generalized'
     )
     estimator <- switch(backend,

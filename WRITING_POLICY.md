@@ -58,12 +58,25 @@ Text must be technically accurate, concise, natural, and easy to scan.
 - Avoid private implementation details unless they affect callers.
 - Keep comments and documentation synchronized with the code.
 
+## References
+
+- Never write a bibliographic reference from memory. Retrieve every reference
+  given in documentation, docstrings, or comments from a bibliographic
+  database such as Crossref, PubMed, or the publisher's DOI record during the
+  same task.
+- Copy authors, year, title, venue, volume, pages, and DOI from the retrieved
+  record, and include the DOI when one exists.
+- If no record can be retrieved, do not add the reference; report it to the
+  maintainer instead.
+- Cite a work only for a claim that its retrieved abstract or text supports.
+
 ## Review method
 
 1. Read the relevant code and nearby documentation.
 2. Identify the audience and required facts.
 3. Draft the smallest complete explanation.
-4. Check every technical claim against code or supplied source material.
+4. Check every technical claim against code or supplied source material, and
+   every reference against its retrieved database record.
 5. Edit for clear structure, brevity, and natural rhythm.
 6. Remove generic filler.
 7. Confirm that terminology and formatting match the repository.

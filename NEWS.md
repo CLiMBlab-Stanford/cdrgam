@@ -1,3 +1,9 @@
+# cdrgam 0.5.2
+
+- `methods_facts()` cites Wood (2026, *Statistical Science*) for the
+  neighbourhood cross-validation criteria `"NCV"` and `"QNCV"`, which it
+  previously attributed to Wood (2017).
+
 # cdrgam 0.5.1
 
 - `summary()` of a block or sparse fit no longer crashes R in a random-effect

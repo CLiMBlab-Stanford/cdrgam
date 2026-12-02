@@ -27,3 +27,10 @@ for (engine in c('bam', 'gam')) {
     stopifnot(identical(recorded, methods_facts(engine=engine)$method))
 }
 cat('methods-facts tests passed\n')
+# Neighbourhood cross-validation cites the paper that introduced it.
+stopifnot(identical(methods_facts('mgcv', 'gam', 'NCV')$citations$criterion,
+    'wood2026neighbourhood'),
+    identical(methods_facts('mgcv', 'gam', 'QNCV')$citations$criterion,
+        'wood2026neighbourhood'),
+    identical(methods_facts('mgcv', 'gam', 'GCV.Cp')$citations$criterion,
+        'wood2017generalized'))

@@ -1,5 +1,12 @@
 # Changelog
 
+## cdrgam 0.5.2
+
+- [`methods_facts()`](https://climblab.org/cdrgam/reference/methods_facts.md)
+  cites Wood (2026, *Statistical Science*) for the neighbourhood
+  cross-validation criteria `"NCV"` and `"QNCV"`, which it previously
+  attributed to Wood (2017).
+
 ## cdrgam 0.5.1
 
 - [`summary()`](https://rdrr.io/r/base/summary.html) of a block or

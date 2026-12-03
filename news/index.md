@@ -1,5 +1,11 @@
 # Changelog
 
+## cdrgam 0.5.3
+
+- Printed summaries list why each untested smooth term was not tested,
+  such as the memory a random-effect test needs, with the terms that
+  share a reason on one line.
+
 ## cdrgam 0.5.2
 
 - [`methods_facts()`](https://climblab.org/cdrgam/reference/methods_facts.md)

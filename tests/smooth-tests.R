@@ -160,12 +160,19 @@ for (grouped_summary in grouped_tables) {
 # A random-effect test that integrates out other random terms, here x|subject
 # with s(subject), is left uncomputed with that reason when its dense blocks
 # exceed the memory budget; the other tests are still reported.
-limited <- local({
+limited_summary <- local({
     previous <- options(cdrgam.memory_limit_bytes=1)
     on.exit(options(previous))
-    summary(cdrgam.fit(grouped_design, backend='sparse', method='REML'))$s.table
+    summary(cdrgam.fit(grouped_design, backend='sparse', method='REML'))
 })
+limited <- limited_summary$s.table
 limited_status <- unname(attr(limited, 'test.status'))
+# The printed summary gives the reason with the terms it applies to.
+limited_printed <- capture.output(print(limited_summary))
+stopifnot(any(grepl(
+    '^- the random-effect test needs about .* GiB, more than the memory available: x[|]subject$',
+    limited_printed
+)))
 stopifnot(
     identical(limited_status[1:2], c('Wood (2013b) random effect', 'Wood (2013)')),
     startsWith(limited_status[[3L]], 'not computed: the random-effect test needs about'),

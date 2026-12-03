@@ -993,12 +993,15 @@
             x$s.table, digits=digits, signif.stars=signif.stars,
             has.Pvalue=TRUE, na.print='not tested', cs.ind=1L, ...
         )
-        if (anyNA(x$s.table[, ncol(x$s.table)])) {
+        untested <- is.na(x$s.table[, ncol(x$s.table)])
+        if (any(untested)) {
             cat(
                 'Tests marked "not tested" were not computed. For fully',
                 'penalized terms, this does not indicate fit failure.\n',
                 sep=' '
             )
+            .cdrgam_print_untested_reasons(rownames(x$s.table)[untested],
+                x$s.test[untested])
         }
     }
     fit_statistics <- character()
@@ -1038,6 +1041,22 @@
         )
     }
     invisible(x)
+}
+
+# Lists the recorded reason each untested smooth term was not tested, with
+# the terms that share a reason on one line. Terms without a recorded reason
+# are omitted.
+.cdrgam_print_untested_reasons <- function(terms, statuses) {
+    if (is.null(statuses) || length(statuses) != length(terms)) return(invisible(NULL))
+    reasons <- sub('^not computed: ', '', unname(as.character(statuses)))
+    known <- !is.na(reasons) & nzchar(reasons)
+    if (!any(known)) return(invisible(NULL))
+    cat('Reasons:\n')
+    for (reason in unique(reasons[known])) {
+        cat('- ', reason, ': ', paste(terms[known & reasons == reason], collapse=', '),
+            '\n', sep='')
+    }
+    invisible(NULL)
 }
 
 #' Summarize a fitted CDR-GAM

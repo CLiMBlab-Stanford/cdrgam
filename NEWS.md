@@ -1,3 +1,14 @@
+# cdrgam (development version)
+
+- Sparse `gaulss` fits form their weighted cross products with dense BLAS
+  products for design columns that most rows touch, such as population IRF
+  terms. This applies to the inner Fisher-scoring moments, the final observed
+  Hessian, and the Hessian derivatives in the exact smoothing-parameter score.
+  Fitted values are unchanged; on Natural Stories subsets a two-subject
+  model fits about 13 times faster and a 32-subject model about 4 times
+  faster. The design cache also stores a dense copy of those columns, and its
+  memory check counts that copy.
+
 # cdrgam 0.5.3
 
 - Printed summaries list why each untested smooth term was not tested, such

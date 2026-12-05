@@ -1,33 +1,86 @@
-# Returns crossprod(X) for one chunk of design rows as a symmetric sparse
-# matrix. Columns that are nonzero in at least `dense_fraction` of the rows,
-# such as population IRF terms that every response's history touches, are
-# multiplied as a dense block with BLAS; a general sparse product spends many
-# times longer on such columns. The remaining active columns contribute their
-# sparse-by-dense and sparse-by-sparse blocks. Chunks with fewer than
-# `minimum_dense` dense columns use the sparse product directly.
-.sparse_chunk_crossprod <- function(X, dense_fraction=0.3, minimum_dense=32L) {
+# Splits a design chunk into its dense and sparse active columns for
+# `.sparse_chunk_crossprod()`. Columns that are nonzero in at least
+# `dense_fraction` of the rows, such as population IRF terms that every
+# response's history touches, form a base matrix for BLAS products; a general
+# sparse product spends many times longer on such columns. With fewer than
+# `minimum_dense` such columns the split keeps only the sparse chunk. A split
+# can be built once for a cached design and reused across products with
+# different row weights.
+.sparse_column_split <- function(X, dense_fraction=0.3, minimum_dense=32L) {
     X <- methods::as(methods::as(X, 'CsparseMatrix'), 'generalMatrix')
     counts <- diff(X@p)
     dense <- which(counts >= dense_fraction * nrow(X))
-    if (length(dense) < minimum_dense) {
-        return(Matrix::forceSymmetric(Matrix::crossprod(X), uplo='U'))
+    output <- if (length(dense) < minimum_dense) {
+        list(X=X, dense=integer(), sparse=integer(), dense_block=NULL,
+            sparse_block=NULL)
+    } else {
+        sparse <- setdiff(which(counts > 0L), dense)
+        list(
+            X=NULL, dense=dense, sparse=sparse,
+            dense_block=as.matrix(X[, dense, drop=FALSE]),
+            sparse_block=if (length(sparse)) X[, sparse, drop=FALSE]
+        )
     }
-    sparse <- setdiff(which(counts > 0L), dense)
-    dense_block <- as.matrix(X[, dense, drop=FALSE])
-    dense_product <- crossprod(dense_block)
+    output$rows <- nrow(X)
+    output$columns <- ncol(X)
+    class(output) <- 'cdrgam_column_split'
+    output
+}
+
+# Restricts a column split to a subset of its rows.
+.sparse_column_split_rows <- function(split, rows) {
+    take <- function(block) if (!is.null(block)) block[rows, , drop=FALSE]
+    split$X <- take(split$X)
+    split$dense_block <- take(split$dense_block)
+    split$sparse_block <- take(split$sparse_block)
+    split$rows <- length(rows)
+    split
+}
+
+# Returns crossprod(X), or crossprod(X, weights * X) when row `weights` are
+# supplied, for one chunk of design rows as a symmetric sparse matrix. Weights
+# may be negative, as for observed-information terms. `X` is a design chunk or
+# a split from `.sparse_column_split()`. The dense columns are multiplied with
+# BLAS, and the remaining active columns contribute their sparse-by-dense and
+# sparse-by-sparse blocks.
+.sparse_chunk_crossprod <- function(
+        X, weights=NULL, dense_fraction=0.3, minimum_dense=32L
+) {
+    split <- if (inherits(X, 'cdrgam_column_split')) X else {
+        .sparse_column_split(X, dense_fraction, minimum_dense)
+    }
+    if (!is.null(weights) && length(weights) != split$rows) {
+        stop('Cross-product weights must have one value per design row')
+    }
+    weighted <- function(block) {
+        if (is.null(weights)) block
+        else if (is.matrix(block)) weights * block
+        else Matrix::Diagonal(x=weights) %*% block
+    }
+    if (!length(split$dense)) {
+        return(Matrix::forceSymmetric(
+            Matrix::crossprod(split$X, weighted(split$X)), uplo='U'
+        ))
+    }
+    dense <- split$dense
+    sparse <- split$sparse
+    dense_block <- split$dense_block
+    weighted_dense <- weighted(dense_block)
+    dense_product <- crossprod(dense_block, weighted_dense)
     rows <- rep(dense, times=length(dense))
     columns <- rep(dense, each=length(dense))
     values <- as.vector(dense_product)
     if (length(sparse)) {
-        sparse_block <- X[, sparse, drop=FALSE]
-        cross <- as.matrix(Matrix::crossprod(sparse_block, dense_block))
+        sparse_block <- split$sparse_block
+        cross <- as.matrix(Matrix::crossprod(sparse_block, weighted_dense))
         rows <- c(rows, rep(sparse, times=length(dense)),
             rep(dense, each=length(sparse)))
         columns <- c(columns, rep(dense, each=length(sparse)),
             rep(sparse, times=length(dense)))
         values <- c(values, as.vector(cross), as.vector(cross))
         sparse_product <- methods::as(
-            Matrix::crossprod(sparse_block), 'TsparseMatrix'
+            Matrix::crossprod(sparse_block, weighted(sparse_block)),
+            'TsparseMatrix'
         )
         sparse_product <- methods::as(sparse_product, 'generalMatrix')
         rows <- c(rows, sparse[sparse_product@i + 1L])
@@ -40,7 +93,55 @@
     upper <- rows <= columns & values != 0
     Matrix::sparseMatrix(
         i=rows[upper], j=columns[upper], x=values[upper],
-        dims=c(ncol(X), ncol(X)), symmetric=TRUE
+        dims=c(split$columns, split$columns), symmetric=TRUE
+    )
+}
+
+# Returns crossprod(A, weights * B) as a sparse matrix for two splits from
+# `.sparse_column_split()` over the same rows, such as the location and scale
+# designs of a distributional model. Dense-by-dense blocks use BLAS.
+.sparse_split_crossprod_pair <- function(A, B, weights=NULL) {
+    if (A$rows != B$rows) stop('Paired splits must have the same rows')
+    if (!is.null(weights) && length(weights) != A$rows) {
+        stop('Cross-product weights must have one value per design row')
+    }
+    parts <- function(split) {
+        if (!is.null(split$X)) {
+            return(list(list(index=seq_len(split$columns), block=split$X)))
+        }
+        output <- list(list(index=split$dense, block=split$dense_block))
+        if (length(split$sparse)) output[[2L]] <- list(
+            index=split$sparse, block=split$sparse_block
+        )
+        output
+    }
+    weighted <- function(block) {
+        if (is.null(weights)) block
+        else if (is.matrix(block)) weights * block
+        else Matrix::Diagonal(x=weights) %*% block
+    }
+    rows <- integer(); columns <- integer(); values <- numeric()
+    for (left in parts(A)) for (right in parts(B)) {
+        product <- if (is.matrix(left$block) && is.matrix(right$block)) {
+            crossprod(left$block, weighted(right$block))
+        } else Matrix::crossprod(left$block, weighted(right$block))
+        if (is.matrix(product)) {
+            keep <- which(product != 0, arr.ind=TRUE)
+            rows <- c(rows, left$index[keep[, 1L]])
+            columns <- c(columns, right$index[keep[, 2L]])
+            values <- c(values, product[keep])
+        } else {
+            product <- methods::as(
+                methods::as(product, 'generalMatrix'), 'TsparseMatrix'
+            )
+            keep <- product@x != 0
+            rows <- c(rows, left$index[product@i[keep] + 1L])
+            columns <- c(columns, right$index[product@j[keep] + 1L])
+            values <- c(values, product@x[keep])
+        }
+    }
+    Matrix::sparseMatrix(
+        i=rows, j=columns, x=values, dims=c(A$columns, B$columns)
     )
 }
 

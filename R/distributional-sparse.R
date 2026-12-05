@@ -208,8 +208,13 @@
     sample <- lapply(assemblies, function(assembly) {
         .cdrgam_sparse_design_chunk(assembly, sample_rows)
     })
-    projected_bytes <- sum(vapply(sample, utils::object.size, numeric(1))) *
-        observation_count / sample_count
+    # The cache holds each design and its column split for the moment
+    # kernel, whose dense block repeats the dense columns as a base matrix.
+    projected_bytes <- sum(vapply(sample, function(chunk) {
+        utils::object.size(chunk) + utils::object.size(
+            .sparse_column_split(chunk)$dense_block
+        )
+    }, numeric(1))) * observation_count / sample_count
     memory <- .cdrgam_memory_availability()
     enabled <- is.finite(memory$available_bytes) &&
         1.25 * projected_bytes <= 0.1 * memory$available_bytes
@@ -218,11 +223,15 @@
             assembly$cached_design <- .cdrgam_sparse_design_chunk(
                 assembly, seq_len(assembly$observation_count)
             )
+            assembly$cached_split <- .sparse_column_split(
+                assembly$cached_design
+            )
             assembly
         })
     }
     bytes <- if (enabled) sum(vapply(assemblies, function(assembly) {
-        utils::object.size(assembly$cached_design)
+        utils::object.size(assembly$cached_design) +
+            utils::object.size(assembly$cached_split$dense_block)
     }, numeric(1))) else 0
     list(
         assemblies=assemblies,
@@ -264,6 +273,17 @@
         .cdrgam_positive_integer(workers, 'gaulss moment worker count'),
         length(starts)
     )
+    # Cached designs carry a column split, so each information product reuses
+    # the dense block instead of rebuilding it from the sparse design.
+    information_design <- function(assembly, X, rows) {
+        split <- assembly$cached_split
+        if (is.null(split)) return(X)
+        if (length(rows) == split$rows &&
+                identical(rows, seq_len(split$rows))) {
+            return(split)
+        }
+        .sparse_column_split_rows(split, rows)
+    }
     evaluate <- function(local_batches) {
         location_gradient <- if (use_location) numeric(location$dimension)
         scale_gradient <- if (use_scale) numeric(scale$dimension)
@@ -287,10 +307,10 @@
                 Matrix::crossprod(X_location, location_score)
             )
             if (isTRUE(include_information)) {
-                weighted_location <- Matrix::Diagonal(
-                    x=sqrt(weight_rows / sigma_rows^2)
-                ) %*% X_location
-                location_part <- Matrix::crossprod(weighted_location)
+                location_part <- .sparse_chunk_crossprod(
+                    information_design(location, X_location, rows),
+                    weights=weight_rows / sigma_rows^2
+                )
                 location_sum$add(location_part)
             }
         }
@@ -312,15 +332,15 @@
                                     3 * residual_rows^2 / sigma_rows^4
                             )
                     )
-                    Matrix::crossprod(
-                        X_scale,
-                        Matrix::Diagonal(x=scale_weight) %*% X_scale
+                    .sparse_chunk_crossprod(
+                        information_design(scale, X_scale, rows),
+                        weights=scale_weight
                     )
                 } else {
-                    weighted_scale <- Matrix::Diagonal(
-                        x=sqrt(weight_rows * 2 * q_rows^2 / sigma_rows^2)
-                    ) %*% X_scale
-                    Matrix::crossprod(weighted_scale)
+                    .sparse_chunk_crossprod(
+                        information_design(scale, X_scale, rows),
+                        weights=weight_rows * 2 * q_rows^2 / sigma_rows^2
+                    )
                 }
                 scale_sum$add(scale_part)
             }
@@ -328,9 +348,18 @@
         if (isTRUE(include_observed)) {
             cross_weight <- weight_rows * 2 * q_rows * residual_rows /
                 sigma_rows^3
-            cross_part <- if (isTRUE(include_cross)) Matrix::crossprod(
-                X_location, Matrix::Diagonal(x=cross_weight) %*% X_scale
-            ) else NULL
+            cross_part <- if (isTRUE(include_cross)) {
+                left <- information_design(location, X_location, rows)
+                right <- information_design(scale, X_scale, rows)
+                if (inherits(left, 'cdrgam_column_split') &&
+                        inherits(right, 'cdrgam_column_split')) {
+                    .sparse_split_crossprod_pair(
+                        left, right, weights=cross_weight
+                    )
+                } else Matrix::crossprod(
+                    X_location, Matrix::Diagonal(x=cross_weight) %*% X_scale
+                )
+            } else NULL
             if (isTRUE(include_cross)) {
                 cross_sum$add(cross_part)
             }
@@ -3160,6 +3189,29 @@
     Matrix::forceSymmetric(derivative, uplo='U')
 }
 
+# Returns the location, location-by-scale, and scale blocks of a weighted
+# joint cross product for one set of design rows: crossprod(X_location,
+# location_weight * X_location) and the corresponding cross and scale blocks.
+# The designs are chunks or splits from `.sparse_column_split()`; a chunk is
+# split once so its dense columns use BLAS in all three products.
+.cdrgam_gaulss_weighted_blocks <- function(
+        location, scale, location_weight, cross_weight, scale_weight
+) {
+    if (!inherits(location, 'cdrgam_column_split')) {
+        location <- .sparse_column_split(location)
+    }
+    if (!inherits(scale, 'cdrgam_column_split')) {
+        scale <- .sparse_column_split(scale)
+    }
+    list(
+        location=.sparse_chunk_crossprod(location, weights=location_weight),
+        cross=.sparse_split_crossprod_pair(
+            location, scale, weights=cross_weight
+        ),
+        scale=.sparse_chunk_crossprod(scale, weights=scale_weight)
+    )
+}
+
 .cdrgam_gaulss_sparse_hessian_direction <- function(
         assemblies, solution, coefficient_derivative, b
 ) {
@@ -3222,21 +3274,13 @@
             cross_scale_weight * d_scale
         d_scale_weight <- -scale_residual_weight * d_location +
             scale_q_weight * q_rows * d_scale
-        location_part <- Matrix::crossprod(
-            X_location,
-            Matrix::Diagonal(x=d_location_weight) %*% X_location
+        blocks <- .cdrgam_gaulss_weighted_blocks(
+            X_location, X_scale,
+            d_location_weight, d_cross_weight, d_scale_weight
         )
-        cross_part <- Matrix::crossprod(
-            X_location,
-            Matrix::Diagonal(x=d_cross_weight) %*% X_scale
-        )
-        scale_part <- Matrix::crossprod(
-            X_scale,
-            Matrix::Diagonal(x=d_scale_weight) %*% X_scale
-        )
-        location_sum$add(location_part)
-        cross_sum$add(cross_part)
-        scale_sum$add(scale_part)
+        location_sum$add(blocks$location)
+        cross_sum$add(blocks$cross)
+        scale_sum$add(blocks$scale)
     }
     location <- location_sum$result()
     cross <- cross_sum$result()
@@ -3329,32 +3373,27 @@
                 2 * q^2 / sigma^3 + 9 * q * residual^2 / sigma^4 -
                 12 * q^2 * residual^2 / sigma^5
         )
+        # Split each design once; forked workers share the splits.
+        splits <- lapply(names(cached_design), function(parameter) {
+            split <- assemblies[[parameter]]$cached_split
+            if (is.null(split)) .sparse_column_split(cached_design[[parameter]])
+            else split
+        })
+        names(splits) <- names(cached_design)
         evaluate <- function(index) {
             d_location <- direction$location[, index]
             d_scale <- direction$scale[, index]
-            location_part <- Matrix::crossprod(
-                cached_design$location,
-                Matrix::Diagonal(
-                    x=location_scale_weight * d_scale
-                ) %*% cached_design$location
-            )
-            cross_part <- Matrix::crossprod(
-                cached_design$location,
-                Matrix::Diagonal(x=
-                    cross_location_weight * d_location +
-                        cross_scale_weight * d_scale
-                ) %*% cached_design$scale
-            )
-            scale_part <- Matrix::crossprod(
-                cached_design$scale,
-                Matrix::Diagonal(x=
-                    -scale_residual_weight * d_location +
-                        scale_q_weight * q * d_scale
-                ) %*% cached_design$scale
+            blocks <- .cdrgam_gaulss_weighted_blocks(
+                splits$location, splits$scale,
+                location_scale_weight * d_scale,
+                cross_location_weight * d_location +
+                    cross_scale_weight * d_scale,
+                -scale_residual_weight * d_location +
+                    scale_q_weight * q * d_scale
             )
             Matrix::forceSymmetric(rbind(
-                cbind(location_part, cross_part),
-                cbind(Matrix::t(cross_part), scale_part)
+                cbind(blocks$location, blocks$cross),
+                cbind(Matrix::t(blocks$cross), blocks$scale)
             ), uplo='U')
         }
         output <- suppressWarnings(parallel::mclapply(
@@ -3413,6 +3452,8 @@
                     9 * q_rows * residual_rows^2 / sigma_rows^4 -
                     12 * q_rows^2 * residual_rows^2 / sigma_rows^5
         )
+        split_location <- .sparse_column_split(X_location)
+        split_scale <- .sparse_column_split(X_scale)
         for (index in seq_len(count)) {
             d_location <- direction$location[, index]
             d_scale <- direction$scale[, index]
@@ -3421,18 +3462,13 @@
                 cross_scale_weight * d_scale
             d_scale_weight <- -scale_residual_weight * d_location +
                 scale_q_weight * q_rows * d_scale
-            location_part <- Matrix::crossprod(
-                X_location,
-                Matrix::Diagonal(x=d_location_weight) %*% X_location
+            blocks <- .cdrgam_gaulss_weighted_blocks(
+                split_location, split_scale,
+                d_location_weight, d_cross_weight, d_scale_weight
             )
-            cross_part <- Matrix::crossprod(
-                X_location,
-                Matrix::Diagonal(x=d_cross_weight) %*% X_scale
-            )
-            scale_part <- Matrix::crossprod(
-                X_scale,
-                Matrix::Diagonal(x=d_scale_weight) %*% X_scale
-            )
+            location_part <- blocks$location
+            cross_part <- blocks$cross
+            scale_part <- blocks$scale
             location[[index]] <- if (is.null(location[[index]])) {
                 location_part
             } else location[[index]] + location_part

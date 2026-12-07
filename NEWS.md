@@ -1,5 +1,13 @@
 # cdrgam (development version)
 
+- Sparse `gaulss` fits with fewer than 256 coefficients, which use the
+  `"joint"` inner algorithm, now take direct Newton steps on the observed
+  penalized Hessian, including the location-by-scale block, after two
+  Fisher-scoring steps. A Hessian that cannot be factored, or a step that
+  does not descend, falls back to Fisher scoring. On Natural Stories subsets
+  the mean inner solve fell from 20 to 4.6 iterations (two subjects) and from
+  11.7 to 4.1 (32 subjects), with the same fitted criterion.
+
 - Sparse `gaulss` fits form their weighted cross products with dense BLAS
   products for design columns that most rows touch, such as population IRF
   terms. This applies to the inner Fisher-scoring moments, the final observed

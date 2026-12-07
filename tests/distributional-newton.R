@@ -1,0 +1,82 @@
+library(cdrgam)
+
+# The joint inner algorithm switches to direct Newton steps on the observed
+# penalized Hessian. It must reach the same penalized optimum as the
+# Fisher-scoring and coupled algorithms, in fewer iterations than Fisher
+# scoring when heavy-tailed responses make the observed and expected scale
+# curvature differ.
+set.seed(4417)
+impulses <- data.frame(
+    time=sort(stats::runif(300L, 0, 60)),
+    location_signal=stats::rnorm(300L),
+    scale_signal=stats::rnorm(300L)
+)
+responses <- data.frame(
+    time=sort(stats::runif(400L, 0.5, 60)),
+    response=stats::rt(400L, df=3)
+)
+formulas <- list(
+    location=response ~ irf(location_signal, window=c(0, 1), k_l=5),
+    scale=~ irf(scale_signal, window=c(0, 1), k_l=5)
+)
+design <- prepare_cdrgam(
+    formulas, impulses, responses, history='ragged', quiet=TRUE
+)
+assemblies <- lapply(design$parameters, function(parameter_design) {
+    cdrgam:::.cdrgam_distributional_sparse_setup(parameter_design, list())
+})
+sp <- unlist(lapply(assemblies, cdrgam:::.cdrgam_sparse_initial_sp),
+    use.names=FALSE)
+b <- cdrgam:::.cdrgam_gaulss_b(cdrgam_family('gaulss'))
+fit <- function(algorithm) {
+    cdrgam:::.cdrgam_gaulss_sparse_fixed(
+        assemblies, sp, b, tolerance=1e-8, relative_tolerance=1e-14,
+        maxit=200L, algorithm=algorithm
+    )
+}
+joint <- fit('joint')
+alternating <- fit('alternating')
+mixed <- fit('mixed')
+
+close <- function(a, b, tolerance=1e-5) {
+    max(abs(a - b)) <= tolerance * max(1, max(abs(b)))
+}
+cat(sprintf('iterations: joint=%d (newton=%d) alternating=%d mixed=%d\n',
+    joint$iterations, joint$newton_steps, alternating$iterations,
+    mixed$iterations))
+stopifnot(
+    isTRUE(joint$converged),
+    joint$newton_steps > 0L,
+    # The first two iterations take Fisher steps.
+    joint$newton_steps <= joint$iterations - 2L,
+    abs(joint$objective - alternating$objective) <=
+        1e-6 * max(1, abs(alternating$objective)),
+    abs(joint$objective - mixed$objective) <=
+        1e-6 * max(1, abs(mixed$objective)),
+    close(joint$coefficients, mixed$coefficients, 1e-3),
+    joint$iterations < alternating$iterations
+)
+
+# A Newton step is refused without the cross block, for an indefinite
+# Hessian, and for a non-descent step; the caller then uses Fisher scoring.
+newton <- cdrgam:::.cdrgam_gaulss_newton_step
+dimensions <- c(location=2L, scale=2L)
+penalties <- list(location=Matrix::Diagonal(2L) * 0,
+    scale=Matrix::Diagonal(2L) * 0)
+definite <- list(information=list(
+    location=Matrix::Matrix(diag(2), sparse=TRUE),
+    scale=Matrix::Matrix(diag(2), sparse=TRUE),
+    cross=Matrix::Matrix(0.1, 2L, 2L, sparse=TRUE)
+))
+indefinite <- definite
+indefinite$information$cross <- Matrix::Matrix(2, 2L, 2L, sparse=TRUE)
+gradients <- list(location=c(1, -1), scale=c(0.5, 0))
+step <- newton(definite, penalties, gradients, dimensions)
+hessian <- rbind(cbind(diag(2), matrix(0.1, 2, 2)),
+    cbind(matrix(0.1, 2, 2), diag(2)))
+stopifnot(
+    close(unlist(step$steps), -solve(hessian, unlist(gradients)), 1e-10),
+    is.null(newton(indefinite, penalties, gradients, dimensions)),
+    is.null(newton(list(information=definite$information[1:2]),
+        penalties, gradients, dimensions))
+)

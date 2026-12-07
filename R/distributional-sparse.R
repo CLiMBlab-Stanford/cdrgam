@@ -1564,6 +1564,34 @@
     )
 }
 
+# Returns the direct Newton step for the joint gaulss system, or NULL when
+# the observed penalized Hessian cannot be factored or the step is not a
+# descent direction. `moments` must hold observed information with the
+# location-by-scale block.
+.cdrgam_gaulss_newton_step <- function(
+        moments, penalties, gradients, dimensions
+) {
+    information <- moments$information
+    if (is.null(information$cross)) return(NULL)
+    hessian <- Matrix::forceSymmetric(rbind(
+        cbind(information$location + penalties$location, information$cross),
+        cbind(Matrix::t(information$cross), information$scale + penalties$scale)
+    ), uplo='U')
+    gradient <- unlist(gradients, use.names=FALSE)
+    factor <- tryCatch(
+        withCallingHandlers(
+            Matrix::Cholesky(hessian, perm=TRUE, LDL=FALSE),
+            warning=function(warning) stop(conditionMessage(warning))
+        ),
+        error=function(error) NULL
+    )
+    if (is.null(factor)) return(NULL)
+    step <- -as.numeric(Matrix::solve(factor, gradient))
+    if (!all(is.finite(step)) || sum(gradient * step) >= 0) return(NULL)
+    location <- seq_len(dimensions[['location']])
+    list(steps=list(location=step[location], scale=step[-location]))
+}
+
 .cdrgam_gaulss_inner_algorithm <- function(algorithm='auto', dimension) {
     algorithm <- match.arg(
         algorithm, c('auto', 'mixed', 'schur', 'alternating', 'joint')
@@ -1953,6 +1981,13 @@
             is.finite(initial$mixed_iterations)) {
         as.integer(initial$mixed_iterations)
     } else 0L
+    # The joint algorithm takes direct Newton steps on the observed penalized
+    # Hessian, including the location-by-scale block, after two Fisher steps.
+    # A Hessian that cannot be factored, or a step that does not descend,
+    # falls back to the Fisher step; three consecutive fallbacks disable
+    # Newton steps for the rest of the solve.
+    newton_failures <- 0L
+    newton_steps <- 0L
     for (iteration in seq_len(maxit)) {
         global_iteration <- mixed_iteration_offset + iteration
         if (is.function(checkpoint)) checkpoint(
@@ -1976,6 +2011,8 @@
         coupled_eligible <- algorithm %in% c('mixed', 'schur') &&
             global_iteration > 2L && !coupled_disabled
         coupled_step <- coupled_eligible && coupled_retry_delay <= 0L
+        newton_step <- identical(algorithm, 'joint') &&
+            global_iteration > 2L && newton_failures < 3L
         if (coupled_eligible && !coupled_step) {
             notify(
                 'coupled update skipped',
@@ -2003,7 +2040,8 @@
         )
         moments <- .cdrgam_gaulss_sparse_moments(
             assemblies, coefficients, sigma, q, residual, weights,
-            include_observed=coupled_step, include_cross=FALSE,
+            include_observed=coupled_step || newton_step,
+            include_cross=newton_step,
             workers=resolved_moment_workers,
             blas_threads=max(1L, cores %/% resolved_moment_workers)
         )
@@ -2347,37 +2385,64 @@
             }
             next
         }
-        systems <- list(
-            location=Matrix::forceSymmetric(
-                moments$information$location + penalties$location, uplo='U'
-            ),
-            scale=Matrix::forceSymmetric(
-                moments$information$scale + penalties$scale, uplo='U'
+        newton <- if (newton_step) .cdrgam_gaulss_newton_step(
+            moments, penalties, gradients, dimensions
+        )
+        if (newton_step && is.null(newton)) {
+            newton_failures <- newton_failures + 1L
+            notify(
+                'Newton step rejected',
+                iteration=global_iteration,
+                failures=newton_failures
             )
-        )
-        location_factorization <- .cdrgam_gaulss_step_factor(
-            systems$location,
-            assemblies$location$supernodal,
-            factor_location
-        )
-        scale_factorization <- .cdrgam_gaulss_step_factor(
-            systems$scale,
-            assemblies$scale$supernodal,
-            factor_scale
-        )
-        factor_location <- location_factorization$factor
-        factor_scale <- scale_factorization$factor
-        maximum_damping <- max(
-            maximum_damping,
-            location_factorization$damping,
-            scale_factorization$damping
-        )
-        steps <- list(
-            location=-as.numeric(.cdr_factor_solve(
-                factor_location, gradients$location
-            )),
-            scale=-as.numeric(.cdr_factor_solve(factor_scale, gradients$scale))
-        )
+            # The Fisher step needs the expected scale information.
+            moments <- .cdrgam_gaulss_sparse_moments(
+                assemblies, coefficients, sigma, q, residual, weights,
+                workers=resolved_moment_workers,
+                blas_threads=max(1L, cores %/% resolved_moment_workers)
+            )
+        }
+        if (!is.null(newton)) {
+            newton_failures <- 0L
+            newton_steps <- newton_steps + 1L
+            steps <- newton$steps
+        } else {
+            systems <- list(
+                location=Matrix::forceSymmetric(
+                    moments$information$location + penalties$location,
+                    uplo='U'
+                ),
+                scale=Matrix::forceSymmetric(
+                    moments$information$scale + penalties$scale,
+                    uplo='U'
+                )
+            )
+            location_factorization <- .cdrgam_gaulss_step_factor(
+                systems$location,
+                assemblies$location$supernodal,
+                factor_location
+            )
+            scale_factorization <- .cdrgam_gaulss_step_factor(
+                systems$scale,
+                assemblies$scale$supernodal,
+                factor_scale
+            )
+            factor_location <- location_factorization$factor
+            factor_scale <- scale_factorization$factor
+            maximum_damping <- max(
+                maximum_damping,
+                location_factorization$damping,
+                scale_factorization$damping
+            )
+            steps <- list(
+                location=-as.numeric(.cdr_factor_solve(
+                    factor_location, gradients$location
+                )),
+                scale=-as.numeric(.cdr_factor_solve(
+                    factor_scale, gradients$scale
+                ))
+            )
+        }
         gradient_vector <- unlist(gradients, use.names=FALSE)
         step_vector <- unlist(steps, use.names=FALSE)
         step_norm <- max(abs(step_vector))
@@ -2392,7 +2457,7 @@
         step_size <- 1
         minimum_step <- 2^-20
         accepted <- FALSE
-        step_mode <- 'joint'
+        step_mode <- if (!is.null(newton)) 'newton' else 'joint'
         accepted_step <- NULL
         best_line_search_change <- Inf
         while (step_size >= minimum_step) {
@@ -2545,6 +2610,7 @@
         ),
         converged=converged,
         iterations=iteration,
+        newton_steps=newton_steps,
         gradient_norm=gradient_norm,
         termination=termination,
         step_norm=step_norm,

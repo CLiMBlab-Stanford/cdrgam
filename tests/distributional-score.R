@@ -775,7 +775,10 @@ stopifnot(
     max(abs(cold$coefficients - warm$coefficients)) < 1e-4,
     max(abs(cold$linear_predictors - warm$linear_predictors)) < 1e-4,
     warm$iterations <= cold$iterations,
-    cold$iterations < joint$iterations
+    # Direct Newton steps let the joint solve finish before the accelerated
+    # alternating solve.
+    joint$newton_steps > 0L,
+    joint$iterations < cold$iterations
 )
 
 cat('Sparse distributional score checks passed.\n')

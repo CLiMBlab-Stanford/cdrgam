@@ -2204,12 +2204,20 @@ prepare_cdrgam <- function(
 #'   equations. The
 #'   remaining controls below apply to Gaussian sparse fits. The distributional
 #'   sparse solver accepts `crossprod_chunk_size`, `supernodal`,
-#'   `optimizer_maxit`, `optimizer_gradient_tolerance`,
-#'   `optimizer_trust_radius`, `inner_tolerance`,
+#'   `optimizer_maxit`, `optimizer_relative_tolerance`,
+#'   `optimizer_gradient_tolerance`, `optimizer_trust_radius`,
+#'   `inner_tolerance`,
 #'   `inner_relative_tolerance`, `inner_maxit`, `inner_algorithm`,
 #'   `inner_schur_rank`, `cores`,
 #'   `gradient`, `gradient_probes`,
-#'   `gradient_workers`, `score_batch_size`, and `qncv_batch_size`. Its
+#'   `gradient_workers`, `score_batch_size`, and `qncv_batch_size`. Its outer
+#'   optimizer applies the convergence test of mgcv's outer Newton method:
+#'   the largest projected score is at most 5 *
+#'   `optimizer_relative_tolerance` * |criterion| and the last accepted step
+#'   changed the criterion by at most `optimizer_relative_tolerance` *
+#'   |criterion|. `optimizer_relative_tolerance` defaults to mgcv's
+#'   `conv.tol`, `1e-6`. Supplying `optimizer_gradient_tolerance` replaces
+#'   this test with an absolute bound on the largest projected score. Its
 #'   `gradient` may be
 #'   `"auto"` (the default), `"exact"`, or `"hybrid"`. Automatic selection
 #'   uses exact scores for small joint systems and a deterministic matrix-free

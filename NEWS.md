@@ -1,5 +1,19 @@
 # cdrgam (development version)
 
+- Sparse distributional fits stop the outer smoothing-parameter optimizer
+  with the convergence test of mgcv's outer Newton method: the largest
+  projected score is at most 5 * `optimizer_relative_tolerance` *
+  |criterion| and the last accepted step changed the criterion by at most
+  `optimizer_relative_tolerance` * |criterion|. The new
+  `sparse_control$optimizer_relative_tolerance` defaults to mgcv's
+  `conv.tol`, `1e-6`. The previous default was an absolute score tolerance of
+  `2e-3`, which on a criterion near 39,000 kept refining for about 90
+  evaluations that changed the criterion by less than 0.2. An eight-subject
+  Natural Stories location-scale model now fits in 48 instead of 139 outer
+  evaluations. Supplying `optimizer_gradient_tolerance` restores an absolute
+  test. Fits under the new default select slightly different smoothing
+  parameters, and checkpoints written under the old default do not resume.
+
 - Sparse `gaulss` fits with fewer than 256 coefficients, which use the
   `"joint"` inner algorithm, now take direct Newton steps on the observed
   penalized Hessian, including the location-by-scale block, after two

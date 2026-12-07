@@ -76,6 +76,8 @@
         optimizer_maxit=control$optimizer_maxit,
         optimizer_gradient_tolerance=
             control$optimizer_gradient_tolerance,
+        optimizer_relative_tolerance=
+            control$optimizer_relative_tolerance,
         inner_tolerance=control$inner_tolerance,
         inner_relative_tolerance=control$inner_relative_tolerance,
         inner_maxit=control$inner_maxit,
@@ -5067,6 +5069,7 @@
             upper=upper_bound,
             maxit=control$optimizer_maxit,
             gradient_tolerance=control$optimizer_gradient_tolerance,
+            relative_tolerance=control$optimizer_relative_tolerance,
             initial_radius=control$optimizer_trust_radius,
             progress=optimizer_progress_callback,
             state=if (use_optimizer_state) saved_optimizer_state else NULL,
@@ -5109,14 +5112,19 @@
     projected_gradient[at_lower & projected_gradient > 0] <- 0
     projected_gradient[at_upper & projected_gradient < 0] <- 0
     optimization$projected_gradient <- projected_gradient
-    if (max(abs(projected_gradient)) >
-            control$optimizer_gradient_tolerance) {
+    gradient_tolerance <- if (is.null(
+        control$optimizer_relative_tolerance
+    )) control$optimizer_gradient_tolerance else {
+        5 * control$optimizer_relative_tolerance * abs(optimization$value)
+    }
+    optimization$gradient_tolerance <- gradient_tolerance
+    if (max(abs(projected_gradient)) > gradient_tolerance) {
         optimization$convergence <- 1L
         score_message <- paste0(
             'outer score ',
             format(max(abs(projected_gradient)), digits=5),
             ' exceeds tolerance ',
-            format(control$optimizer_gradient_tolerance, digits=5)
+            format(gradient_tolerance, digits=5)
         )
         if (is.null(optimization$message) || !nzchar(optimization$message)) {
             optimization$message <- score_message
@@ -5237,7 +5245,8 @@
     }
     allowed <- c(
         'crossprod_chunk_size', 'supernodal', 'optimizer_maxit',
-        'optimizer_gradient_tolerance', 'optimizer_trust_radius',
+        'optimizer_gradient_tolerance', 'optimizer_relative_tolerance',
+        'optimizer_trust_radius',
         'inner_tolerance', 'inner_relative_tolerance', 'inner_maxit',
         'inner_adaptive_maxit',
         'inner_algorithm', 'inner_schur_rank',
@@ -5257,9 +5266,16 @@
         optimizer_maxit=if (is.null(sparse_control$optimizer_maxit)) {
             500L
         } else as.integer(sparse_control$optimizer_maxit),
-        optimizer_gradient_tolerance=if (is.null(
+        # By default the outer optimizer uses mgcv's relative convergence
+        # test with mgcv's default conv.tol; an explicit absolute
+        # optimizer_gradient_tolerance replaces it.
+        optimizer_gradient_tolerance=
+            sparse_control$optimizer_gradient_tolerance,
+        optimizer_relative_tolerance=if (!is.null(
             sparse_control$optimizer_gradient_tolerance
-        )) 2e-3 else sparse_control$optimizer_gradient_tolerance,
+        )) NULL else if (is.null(
+            sparse_control$optimizer_relative_tolerance
+        )) 1e-6 else sparse_control$optimizer_relative_tolerance,
         optimizer_trust_radius=if (is.null(
             sparse_control$optimizer_trust_radius
         )) 2 else sparse_control$optimizer_trust_radius,

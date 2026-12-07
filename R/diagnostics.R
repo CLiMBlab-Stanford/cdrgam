@@ -329,7 +329,14 @@ fit_diagnostics <- function(object) {
 }
 
 .cdrgam_simplification_tolerance <- function(object) {
-    value <- object$sparse$control$optimizer_gradient_tolerance
+    # Distributional fits record the effective outer tolerance, which is
+    # relative to the criterion by default.
+    value <- if (is.list(object$optimizer)) {
+        object$optimizer$gradient_tolerance
+    }
+    if (is.null(value)) {
+        value <- object$sparse$control$optimizer_gradient_tolerance
+    }
     if (is.numeric(value) && length(value) == 1L && is.finite(value) &&
             value > 0) return(value)
     if (inherits(object, 'cdrgam_distributional_sparse')) 2e-3 else 1e-4

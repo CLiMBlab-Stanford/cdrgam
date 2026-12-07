@@ -138,12 +138,20 @@ weights, and effective degrees of freedom through the converged PIRLS
 equations. The
 remaining controls below apply to Gaussian sparse fits. The distributional
 sparse solver accepts \code{crossprod_chunk_size}, \code{supernodal},
-\code{optimizer_maxit}, \code{optimizer_gradient_tolerance},
-\code{optimizer_trust_radius}, \code{inner_tolerance},
+\code{optimizer_maxit}, \code{optimizer_relative_tolerance},
+\code{optimizer_gradient_tolerance}, \code{optimizer_trust_radius},
+\code{inner_tolerance},
 \code{inner_relative_tolerance}, \code{inner_maxit}, \code{inner_algorithm},
 \code{inner_schur_rank}, \code{cores},
 \code{gradient}, \code{gradient_probes},
-\code{gradient_workers}, \code{score_batch_size}, and \code{qncv_batch_size}. Its
+\code{gradient_workers}, \code{score_batch_size}, and \code{qncv_batch_size}. Its outer
+optimizer applies the convergence test of mgcv's outer Newton method:
+the largest projected score is at most 5 *
+\code{optimizer_relative_tolerance} * |criterion| and the last accepted step
+changed the criterion by at most \code{optimizer_relative_tolerance} *
+|criterion|. \code{optimizer_relative_tolerance} defaults to mgcv's
+\code{conv.tol}, \code{1e-6}. Supplying \code{optimizer_gradient_tolerance} replaces
+this test with an absolute bound on the largest projected score. Its
 \code{gradient} may be
 \code{"auto"} (the default), \code{"exact"}, or \code{"hybrid"}. Automatic selection
 uses exact scores for small joint systems and a deterministic matrix-free

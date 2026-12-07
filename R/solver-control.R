@@ -726,6 +726,7 @@
         maxit=100L,
         adaptive_maxit=maxit,
         gradient_tolerance=1e-4,
+        relative_tolerance=NULL,
         initial_radius=2,
         maximum_radius=10,
         progress=NULL,
@@ -739,6 +740,21 @@
 ) {
     par <- pmin(upper, pmax(lower, as.numeric(par)))
     dimension <- length(par)
+    # With `relative_tolerance`, convergence follows mgcv's outer Newton
+    # test: the projected gradient is at most 5 * relative_tolerance *
+    # |criterion|, and the last accepted step changed the criterion by at
+    # most relative_tolerance * |criterion|. `gradient_tolerance` is then
+    # unused; otherwise it is an absolute projected-gradient tolerance.
+    relative <- !is.null(relative_tolerance)
+    if (relative && (length(relative_tolerance) != 1L ||
+            !is.finite(relative_tolerance) || relative_tolerance <= 0)) {
+        stop('relative_tolerance must be one positive number')
+    }
+    tolerance_at <- function(criterion) {
+        if (relative) 5 * relative_tolerance * abs(criterion)
+        else gradient_tolerance
+    }
+    last_improvement <- Inf
     maximum_recovery_resets <- as.integer(maximum_recovery_resets)
     adaptive_maxit <- as.integer(adaptive_maxit)
     if (length(adaptive_maxit) != 1L || is.na(adaptive_maxit) ||
@@ -1038,8 +1054,8 @@
         candidate_criterion=value,
         gradient_max=max(abs(gradient)),
         projected_gradient_max=max(abs(projected)),
-        gradient_tolerance=gradient_tolerance,
-        gradient_ratio=max(abs(projected)) / gradient_tolerance,
+        gradient_tolerance=tolerance_at(value),
+        gradient_ratio=max(abs(projected)) / tolerance_at(value),
         trust_radius=radius,
         trust_radius_before=radius,
         step_norm=0,
@@ -1096,9 +1112,12 @@
         for (iteration in iteration_sequence) {
         projected <- projected_gradient(par, gradient)
         projected_norm <- max(abs(projected))
-        if (projected_norm <= gradient_tolerance) {
+        if (projected_norm <= tolerance_at(value) && (!relative ||
+                last_improvement <= relative_tolerance * abs(value))) {
             convergence <- 0L
-            message <- 'projected gradient tolerance reached'
+            message <- if (relative) {
+                'relative gradient and criterion-change tolerances reached'
+            } else 'projected gradient tolerance reached'
             break
         }
         iterations <- iteration
@@ -1216,7 +1235,7 @@
                 candidate_gradient
             )
             candidate_norm <- max(abs(candidate_projected))
-            accepted <- candidate_norm <= gradient_tolerance ||
+            accepted <- candidate_norm <= tolerance_at(candidate_value) ||
                 candidate_norm < projected_norm -
                     sqrt(.Machine$double.eps) * max(1, projected_norm)
             if (accepted) step_type <- paste0(step_type, '_noise_limited')
@@ -1241,8 +1260,8 @@
                 candidate_criterion=candidate_value,
                 gradient_max=max(abs(gradient)),
                 projected_gradient_max=projected_norm,
-                gradient_tolerance=gradient_tolerance,
-                gradient_ratio=projected_norm / gradient_tolerance,
+                gradient_tolerance=tolerance_at(value),
+                gradient_ratio=projected_norm / tolerance_at(value),
                 trust_radius=radius,
                 trust_radius_before=radius_before,
                 step_norm=sqrt(sum(step^2)),
@@ -1351,6 +1370,7 @@
                 hessian <- (hessian + t(hessian)) / 2
             }
         }
+        last_improvement <- abs(value - candidate_value)
         par <- candidate
         value <- candidate_value
         gradient <- candidate_gradient
@@ -1377,8 +1397,8 @@
             gradient_max=max(abs(gradient)),
             projected_gradient_max=max(abs(candidate_projected)),
             previous_projected_gradient_max=projected_norm,
-            gradient_tolerance=gradient_tolerance,
-            gradient_ratio=max(abs(candidate_projected)) / gradient_tolerance,
+            gradient_tolerance=tolerance_at(value),
+            gradient_ratio=max(abs(candidate_projected)) / tolerance_at(value),
             trust_radius=radius,
             trust_radius_before=radius_before,
             step_norm=sqrt(sum(step^2)),
@@ -1448,8 +1468,8 @@
         candidate_criterion=value,
         gradient_max=max(abs(gradient)),
         projected_gradient_max=max(abs(final_projected)),
-        gradient_tolerance=gradient_tolerance,
-        gradient_ratio=max(abs(final_projected)) / gradient_tolerance,
+        gradient_tolerance=tolerance_at(value),
+        gradient_ratio=max(abs(final_projected)) / tolerance_at(value),
         trust_radius=radius,
         trust_radius_before=radius,
         step_norm=0,
@@ -1483,6 +1503,7 @@
         rejected_steps=rejected,
         curvature_resets=curvature_resets,
         recovery_resets=recovery_resets,
+        gradient_tolerance=tolerance_at(value),
         optimizer_state=optimizer_state(iterations),
         history=history
     )

@@ -6,7 +6,9 @@
 # `minimum_dense` such columns the split keeps only the sparse chunk. A split
 # can be built once for a cached design and reused across products with
 # different row weights.
-.sparse_column_split <- function(X, dense_fraction=0.3, minimum_dense=32L) {
+.sparse_column_split <- function(
+        X, dense_fraction=0.3, minimum_dense=32L, row_groups=FALSE
+) {
     X <- methods::as(methods::as(X, 'CsparseMatrix'), 'generalMatrix')
     counts <- diff(X@p)
     dense <- which(counts >= dense_fraction * nrow(X))
@@ -23,7 +25,108 @@
     }
     output$rows <- nrow(X)
     output$columns <- ncol(X)
+    if (isTRUE(row_groups) && !is.null(output$sparse_block)) {
+        output$groups <- .sparse_row_groups(output$sparse_block)
+    }
     class(output) <- 'cdrgam_column_split'
+    output
+}
+
+# Groups the rows of a sparse block by their exact column pattern and stores
+# each group's columns as a dense matrix. In grouped designs, such as
+# by-subject IRF terms, every row of one subject touches the same columns, so
+# the block is a set of small dense blocks that BLAS multiplies far faster
+# than a general sparse product. Returns NULL when there would be more than
+# `rows / minimum_rows` groups. `row_group` numbers groups in order of first
+# appearance, so two blocks with the same row partition have identical
+# `row_group` vectors.
+.sparse_row_groups <- function(block, minimum_rows=32L) {
+    block <- methods::as(methods::as(block, 'CsparseMatrix'), 'generalMatrix')
+    rows <- nrow(block)
+    if (!rows) return(NULL)
+    by_row <- methods::as(block, 'RsparseMatrix')
+    counts <- diff(by_row@p)
+    key <- vapply(seq_len(rows), function(row) {
+        if (!counts[[row]]) return('')
+        paste(by_row@j[(by_row@p[[row]] + 1L):by_row@p[[row + 1L]]],
+            collapse=',')
+    }, character(1))
+    row_group <- match(key, unique(key))
+    count <- max(row_group)
+    if (count > rows / minimum_rows) return(NULL)
+    members <- split(seq_len(rows), row_group)
+    columns <- lapply(members, function(member) {
+        row <- member[[1L]]
+        if (!counts[[row]]) integer() else
+            by_row@j[(by_row@p[[row]] + 1L):by_row@p[[row + 1L]]] + 1L
+    })
+    blocks <- Map(function(member, column) {
+        as.matrix(block[member, column, drop=FALSE])
+    }, members, columns)
+    list(
+        row_group=row_group,
+        position=unlist(lapply(members, seq_along), use.names=FALSE)[
+            order(unlist(members, use.names=FALSE))
+        ],
+        columns=unname(columns),
+        blocks=unname(blocks),
+        local=unname(members)
+    )
+}
+
+# Restricts row groups to a subset of rows. Each present group keeps the rows
+# of its dense block that fall in `rows`, in the order of `rows`, and records
+# their positions within the subset.
+.sparse_row_groups_rows <- function(groups, rows) {
+    if (is.null(groups)) return(NULL)
+    ids <- groups$row_group[rows]
+    present <- unique(ids)
+    local <- split(seq_along(rows), factor(ids, levels=present))
+    list(
+        row_group=match(ids, present),
+        position=NULL,
+        columns=groups$columns[present],
+        blocks=Map(function(group, positions) {
+            groups$blocks[[group]][
+                groups$position[rows[positions]], , drop=FALSE
+            ]
+        }, present, local),
+        local=unname(local)
+    )
+}
+
+# Returns the triplets of sum_g crossprod(A_g, w_g * B_g) over row groups
+# shared by two grouped blocks, where A_g and B_g are the groups' dense
+# blocks. Column indices are those of the blocks.
+.sparse_grouped_product <- function(left, right, weights=NULL) {
+    rows <- integer(); columns <- integer(); values <- numeric()
+    pieces <- lapply(seq_along(left$blocks), function(g) {
+        local <- left$local[[g]]
+        right_block <- right$blocks[[g]]
+        if (!is.null(weights)) right_block <- weights[local] * right_block
+        product <- crossprod(left$blocks[[g]], right_block)
+        list(
+            i=rep(left$columns[[g]], times=ncol(product)),
+            j=rep(right$columns[[g]], each=nrow(product)),
+            x=as.vector(product)
+        )
+    })
+    list(
+        i=unlist(lapply(pieces, `[[`, 'i'), use.names=FALSE),
+        j=unlist(lapply(pieces, `[[`, 'j'), use.names=FALSE),
+        x=unlist(lapply(pieces, `[[`, 'x'), use.names=FALSE)
+    )
+}
+
+# Returns crossprod(B, D) for a grouped sparse block B and a dense matrix D
+# over the same rows, as a dense matrix with one row per column of B.
+.sparse_grouped_dense_product <- function(groups, dense, column_count) {
+    output <- matrix(0, column_count, ncol(dense))
+    for (g in seq_along(groups$blocks)) {
+        local <- groups$local[[g]]
+        output[groups$columns[[g]], ] <- output[groups$columns[[g]], ] +
+            crossprod(groups$blocks[[g]], dense[local, , drop=FALSE])
+    }
     output
 }
 
@@ -33,6 +136,7 @@
     split$X <- take(split$X)
     split$dense_block <- take(split$dense_block)
     split$sparse_block <- take(split$sparse_block)
+    split$groups <- .sparse_row_groups_rows(split$groups, rows)
     split$rows <- length(rows)
     split
 }
@@ -72,20 +176,34 @@
     values <- as.vector(dense_product)
     if (length(sparse)) {
         sparse_block <- split$sparse_block
-        cross <- as.matrix(Matrix::crossprod(sparse_block, weighted_dense))
+        groups <- split$groups
+        cross <- if (is.null(groups)) {
+            as.matrix(Matrix::crossprod(sparse_block, weighted_dense))
+        } else {
+            .sparse_grouped_dense_product(
+                groups, weighted_dense, length(sparse)
+            )
+        }
         rows <- c(rows, rep(sparse, times=length(dense)),
             rep(dense, each=length(sparse)))
         columns <- c(columns, rep(dense, each=length(sparse)),
             rep(sparse, times=length(dense)))
         values <- c(values, as.vector(cross), as.vector(cross))
-        sparse_product <- methods::as(
-            Matrix::crossprod(sparse_block, weighted(sparse_block)),
-            'TsparseMatrix'
-        )
-        sparse_product <- methods::as(sparse_product, 'generalMatrix')
-        rows <- c(rows, sparse[sparse_product@i + 1L])
-        columns <- c(columns, sparse[sparse_product@j + 1L])
-        values <- c(values, sparse_product@x)
+        if (is.null(groups)) {
+            sparse_product <- methods::as(
+                Matrix::crossprod(sparse_block, weighted(sparse_block)),
+                'TsparseMatrix'
+            )
+            sparse_product <- methods::as(sparse_product, 'generalMatrix')
+            rows <- c(rows, sparse[sparse_product@i + 1L])
+            columns <- c(columns, sparse[sparse_product@j + 1L])
+            values <- c(values, sparse_product@x)
+        } else {
+            grouped <- .sparse_grouped_product(groups, groups, weights)
+            rows <- c(rows, sparse[grouped$i])
+            columns <- c(columns, sparse[grouped$j])
+            values <- c(values, grouped$x)
+        }
     }
     # The dense blocks hold exact zeros wherever two columns share no row,
     # such as coefficients of different subjects within one chunk. Storing
@@ -121,7 +239,45 @@
         else Matrix::Diagonal(x=weights) %*% block
     }
     rows <- integer(); columns <- integer(); values <- numeric()
+    # With a shared row partition the sparse blocks multiply group by group,
+    # and each sparse-by-dense product does too.
+    grouped <- !is.null(A$groups) && !is.null(B$groups) &&
+        identical(A$groups$row_group, B$groups$row_group)
     for (left in parts(A)) for (right in parts(B)) {
+        left_sparse <- !is.matrix(left$block) && !is.null(A$groups) &&
+            identical(left$index, A$sparse)
+        right_sparse <- !is.matrix(right$block) && !is.null(B$groups) &&
+            identical(right$index, B$sparse)
+        if (grouped && left_sparse && right_sparse) {
+            product <- .sparse_grouped_product(A$groups, B$groups, weights)
+            keep <- product$x != 0
+            rows <- c(rows, left$index[product$i[keep]])
+            columns <- c(columns, right$index[product$j[keep]])
+            values <- c(values, product$x[keep])
+            next
+        }
+        if (left_sparse && is.matrix(right$block)) {
+            product <- .sparse_grouped_dense_product(
+                A$groups, weighted(right$block), length(left$index)
+            )
+            keep <- which(product != 0, arr.ind=TRUE)
+            rows <- c(rows, left$index[keep[, 1L]])
+            columns <- c(columns, right$index[keep[, 2L]])
+            values <- c(values, product[keep])
+            next
+        }
+        if (right_sparse && is.matrix(left$block)) {
+            product <- t(.sparse_grouped_dense_product(
+                B$groups,
+                if (is.null(weights)) left$block else weights * left$block,
+                length(right$index)
+            ))
+            keep <- which(product != 0, arr.ind=TRUE)
+            rows <- c(rows, left$index[keep[, 1L]])
+            columns <- c(columns, right$index[keep[, 2L]])
+            values <- c(values, product[keep])
+            next
+        }
         product <- if (is.matrix(left$block) && is.matrix(right$block)) {
             crossprod(left$block, weighted(right$block))
         } else Matrix::crossprod(left$block, weighted(right$block))

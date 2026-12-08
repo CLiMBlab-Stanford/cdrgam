@@ -1,5 +1,15 @@
 # cdrgam (development version)
 
+- Cached designs of sparse `gaulss` fits group the rows of their sparse
+  columns by column pattern and store each group's columns as a dense block,
+  so weighted cross products multiply group by group with BLAS. In grouped
+  designs every row of one subject touches the same by-subject IRF columns.
+  Groups are used only when there are at most one per 32 rows. On a
+  32-subject Natural Stories location-scale model with by-subject IRFs (57
+  groups), one moments pass took 2.6 instead of 4.4 seconds and the fit 2,232
+  instead of 2,676 seconds, with the same criterion. The design cache grew
+  from 364 to 461 MB.
+
 - The extended Fellner-Schall warm-up of sparse `gaulss` fits computes the
   traces of all penalty derivatives in one selected-inverse pass instead of
   one penalty at a time. On a 32-subject Natural Stories location-scale

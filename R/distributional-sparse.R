@@ -212,8 +212,10 @@
     })
     # The cache holds each design and its column split for the moment
     # kernel, whose dense block repeats the dense columns as a base matrix.
+    # Row groups store the sparse columns again as dense blocks, which take
+    # at most about as much memory as the sparse chunk itself.
     projected_bytes <- sum(vapply(sample, function(chunk) {
-        utils::object.size(chunk) + utils::object.size(
+        2 * utils::object.size(chunk) + utils::object.size(
             .sparse_column_split(chunk)$dense_block
         )
     }, numeric(1))) * observation_count / sample_count
@@ -226,14 +228,15 @@
                 assembly, seq_len(assembly$observation_count)
             )
             assembly$cached_split <- .sparse_column_split(
-                assembly$cached_design
+                assembly$cached_design, row_groups=TRUE
             )
             assembly
         })
     }
     bytes <- if (enabled) sum(vapply(assemblies, function(assembly) {
         utils::object.size(assembly$cached_design) +
-            utils::object.size(assembly$cached_split$dense_block)
+            utils::object.size(assembly$cached_split$dense_block) +
+            utils::object.size(assembly$cached_split$groups)
     }, numeric(1))) else 0
     list(
         assemblies=assemblies,

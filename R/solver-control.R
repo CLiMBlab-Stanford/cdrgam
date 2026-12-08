@@ -229,21 +229,37 @@
 
 # Returns the names of signature fields that differ. Numeric summaries are
 # compared with a relative tolerance; every other field must be identical.
+# Nested lists, such as the per-parameter signatures of distributional fits,
+# are compared element by element, and the summaries from
+# `.solver_numeric_signature()` inside them get the same tolerance.
 .checkpoint_signature_differences <- function(stored, current,
         tolerance=1e-10) {
     if (!is.list(stored) || !is.list(current)) return('model_signature')
-    fields <- union(names(stored), names(current))
-    fields[!vapply(fields, function(field) {
-        left <- stored[[field]]
-        right <- current[[field]]
-        if (field %in% .checkpoint_numeric_fields &&
-                is.numeric(left) && is.numeric(right)) {
+    summary_names <- c('length', 'finite', 'sum', 'absolute', 'square')
+    close <- function(left, right) {
+        identical(names(left), names(right)) &&
+            length(left) == length(right) &&
+            all(abs(left - right) <=
+                tolerance * pmax(1, abs(left), abs(right)))
+    }
+    same <- function(left, right, numeric_field=FALSE) {
+        if (is.list(left) && is.list(right)) {
             return(identical(names(left), names(right)) &&
                 length(left) == length(right) &&
-                all(abs(left - right) <=
-                    tolerance * pmax(1, abs(left), abs(right))))
+                all(vapply(seq_along(left), function(index) {
+                    same(left[[index]], right[[index]])
+                }, logical(1))))
+        }
+        if (is.numeric(left) && is.numeric(right) && (numeric_field ||
+                identical(names(left), summary_names))) {
+            return(close(left, right))
         }
         identical(left, right)
+    }
+    fields <- union(names(stored), names(current))
+    fields[!vapply(fields, function(field) {
+        same(stored[[field]], current[[field]],
+            numeric_field=field %in% .checkpoint_numeric_fields)
     }, logical(1))]
 }
 

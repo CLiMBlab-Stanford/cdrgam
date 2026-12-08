@@ -1,5 +1,11 @@
 # cdrgam (development version)
 
+- Checkpoints of sparse `gaulss` fits resume on another node. Their model
+  signature nests numeric summaries inside per-parameter lists, which were
+  compared exactly, so rounding differences from another CPU or BLAS
+  rejected the checkpoint as belonging to a different model. Nested
+  summaries now get the same relative tolerance as top-level ones.
+
 - The solver line in summaries of sparse `gaulss` fits names the warm-up
   that ran. It said "matrix-free stochastic warm-up" for every fit with
   hybrid gradients, including those warmed up with extended Fellner-Schall

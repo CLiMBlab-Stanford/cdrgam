@@ -1,5 +1,10 @@
 # cdrgam (development version)
 
+- The solver line in summaries of sparse `gaulss` fits names the warm-up
+  that ran. It said "matrix-free stochastic warm-up" for every fit with
+  hybrid gradients, including those warmed up with extended Fellner-Schall
+  updates, the default since that warm-up was added.
+
 - Sparse `gaulss` fits cache their design when 1.25 times its projected
   size fits in a quarter of available memory, instead of a tenth. On the
   full Natural Stories training set (171 subjects, 386,249 responses), a

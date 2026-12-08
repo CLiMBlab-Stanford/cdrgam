@@ -65,5 +65,8 @@ stopifnot(
     isTRUE(warmed$converged),
     is.finite(warmed$reml),
     is.finite(exact$reml),
-    warmed$reml <= exact$reml + 1e-3 * max(1, abs(exact$reml))
+    warmed$reml <= exact$reml + 1e-3 * max(1, abs(exact$reml)),
+    # The solver line names the warm-up that ran.
+    grepl('Fellner-Schall warm-up', warmed$cdrgam$solver, fixed=TRUE),
+    !grepl('warm-up', exact$cdrgam$solver, fixed=TRUE)
 )

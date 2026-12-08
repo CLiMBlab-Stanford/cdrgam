@@ -2153,9 +2153,9 @@ prepare_cdrgam <- function(
 #'   joint Gaussian location--scale LAML), and `"sparse"` uses streamed sparse
 #'   Gaussian, supported generalized, or joint Gaussian location--scale
 #'   optimization. Under REML, the distributional sparse solver ends with exact
-#'   outer scores; large systems use matrix-free stochastic scores for a
-#'   warm-up by default, then use safeguarded trust-region BFGS for exact
-#'   refinement. Distributional QNCV uses exact gradients throughout.
+#'   outer scores. Large systems first update the smoothing parameters with
+#'   an extended Fellner-Schall warm-up by default; safeguarded trust-region
+#'   BFGS then refines them with exact scores. Distributional QNCV uses exact gradients throughout.
 #'   Select the Gaussian trust-region optimizer with
 #'   `sparse_control=list(gradient="exact", outer_optimizer="bfgs_trust")`.
 #' @param checkpoint Optional checkpoint path for a custom backend. Checkpoints

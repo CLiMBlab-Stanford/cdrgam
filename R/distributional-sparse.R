@@ -5834,10 +5834,13 @@
                         'Fisher scoring, low-rank leave-out',
                         'updates, exact-score BFGS)'
                     )
-                } else if (identical(control$gradient_method, 'hybrid')) {
+                } else if (control$warmup %in% c('efs', 'stochastic')) {
                     paste(
                         '(streamed', control$inner_algorithm,
-                        'Fisher scoring, matrix-free stochastic',
+                        'Fisher scoring,',
+                        if (identical(control$warmup, 'efs')) {
+                            'extended Fellner-Schall'
+                        } else 'matrix-free stochastic',
                         'warm-up, exact-score BFGS refinement)'
                     )
                 } else {

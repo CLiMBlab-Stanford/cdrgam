@@ -259,8 +259,16 @@ stopifnot(
     !numerically_converged(6.2743e-9, 1.0594e-8, 299647.5249),
     !numerically_converged(-1, 1.0594e-8, 299647.5249),
     !numerically_converged(-6.2743e-9, 1, 299647.5249),
+    # Automatic selection depends on the estimated joint factor memory, not
+    # the coefficient count.
     identical(inner_algorithm('auto', 255L), 'joint'),
-    identical(inner_algorithm('auto', 256L), 'mixed'),
+    identical(inner_algorithm('auto', 100000L), 'joint'),
+    identical(inner_algorithm('auto', 1000L, factor_bytes=1e6,
+        available_bytes=1e9), 'joint'),
+    identical(inner_algorithm('auto', 1000L, factor_bytes=3e8,
+        available_bytes=1e9), 'mixed'),
+    identical(inner_algorithm('auto', 1000L, factor_bytes=NA_real_,
+        available_bytes=1e9), 'joint'),
     identical(inner_algorithm('schur', 1000L), 'schur'),
     identical(inner_algorithm('joint', 1000L), 'joint'),
     identical(forcing_tolerance(100), 0.1),

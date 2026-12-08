@@ -1566,12 +1566,13 @@
     )
 }
 
-# Returns the direct Newton step for the joint gaulss system, or NULL when
-# the observed penalized Hessian cannot be factored or the step is not a
-# descent direction. `moments` must hold observed information with the
-# location-by-scale block.
+# Returns the direct Newton step for the joint gaulss system and its factor,
+# or NULL when the observed penalized Hessian cannot be factored or the step
+# is not a descent direction. `moments` must hold observed information with
+# the location-by-scale block. A `previous` factor of the same pattern is
+# updated numerically, which skips the symbolic analysis.
 .cdrgam_gaulss_newton_step <- function(
-        moments, penalties, gradients, dimensions
+        moments, penalties, gradients, dimensions, previous=NULL
 ) {
     information <- moments$information
     if (is.null(information$cross)) return(NULL)
@@ -1580,26 +1581,93 @@
         cbind(Matrix::t(information$cross), information$scale + penalties$scale)
     ), uplo='U')
     gradient <- unlist(gradients, use.names=FALSE)
-    factor <- tryCatch(
+    attempt <- function(expression) tryCatch(
         withCallingHandlers(
-            Matrix::Cholesky(hessian, perm=TRUE, LDL=FALSE),
+            expression,
             warning=function(warning) stop(conditionMessage(warning))
         ),
         error=function(error) NULL
     )
-    if (is.null(factor)) return(NULL)
-    step <- -as.numeric(Matrix::solve(factor, gradient))
+    solve <- function(factor) -as.numeric(Matrix::solve(factor, gradient))
+    # An updated factor keeps the previous symbolic pattern; check the solve
+    # so that a changed Hessian pattern falls back to a fresh factorization.
+    solved <- function(step) all(is.finite(step)) && sqrt(sum(
+        (as.numeric(hessian %*% step) + gradient)^2
+    )) <= 1e-8 * max(1, sqrt(sum(gradient^2)))
+    factor <- if (!is.null(previous)) attempt(Matrix::update(previous, hessian))
+    step <- if (!is.null(factor)) solve(factor)
+    if (is.null(factor) || !solved(step)) {
+        factor <- attempt(Matrix::Cholesky(hessian, perm=TRUE, LDL=FALSE))
+        if (is.null(factor)) return(NULL)
+        step <- solve(factor)
+    }
     if (!all(is.finite(step)) || sum(gradient * step) >= 0) return(NULL)
     location <- seq_len(dimensions[['location']])
-    list(steps=list(location=step[location], scale=step[-location]))
+    list(
+        steps=list(location=step[location], scale=step[-location]),
+        factor=factor
+    )
 }
 
-.cdrgam_gaulss_inner_algorithm <- function(algorithm='auto', dimension) {
+# Chooses the inner algorithm. `auto` uses `joint`, which factors the full
+# penalized Hessian, unless its estimated factor needs more than a quarter of
+# `available_bytes`; then it uses the matrix-free `mixed` algorithm. Without
+# an estimate, `auto` uses `joint`.
+.cdrgam_gaulss_inner_algorithm <- function(
+        algorithm='auto', dimension, factor_bytes=NULL, available_bytes=NULL
+) {
     algorithm <- match.arg(
         algorithm, c('auto', 'mixed', 'schur', 'alternating', 'joint')
     )
     if (!identical(algorithm, 'auto')) return(algorithm)
-    if (dimension >= 256L) 'mixed' else 'joint'
+    too_large <- length(factor_bytes) == 1L && is.finite(factor_bytes) &&
+        length(available_bytes) == 1L && is.finite(available_bytes) &&
+        factor_bytes > 0.25 * available_bytes
+    if (too_large) 'mixed' else 'joint'
+}
+
+# Estimates the bytes of a sparse Cholesky factor of the full penalized gaulss
+# Hessian. The Hessian pattern is the union of the location, location-by-scale,
+# and scale cross-product patterns of the designs and the penalty patterns.
+# Factoring a diagonally dominant matrix with that pattern gives the factor's
+# nonzero count without forming the Hessian values.
+.cdrgam_gaulss_joint_factor_bytes <- function(assemblies) {
+    pattern <- function(X) {
+        X <- methods::as(methods::as(X, 'CsparseMatrix'), 'generalMatrix')
+        X@x <- rep.int(1, length(X@x))
+        X
+    }
+    location <- pattern(.cdrgam_sparse_design_chunk(
+        assemblies$location, seq_len(assemblies$location$observation_count)
+    ))
+    scale <- pattern(.cdrgam_sparse_design_chunk(
+        assemblies$scale, seq_len(assemblies$scale$observation_count)
+    ))
+    penalty_pattern <- function(assembly) {
+        dimension <- assembly$dimension
+        output <- Matrix::sparseMatrix(
+            i=integer(), j=integer(), x=numeric(), dims=c(dimension, dimension)
+        )
+        for (component in assembly$penalty_components) {
+            output <- output + abs(methods::as(component, 'generalMatrix'))
+        }
+        output
+    }
+    structure <- rbind(
+        cbind(Matrix::crossprod(location) + penalty_pattern(
+            assemblies$location
+        ), Matrix::crossprod(location, scale)),
+        cbind(Matrix::crossprod(scale, location), Matrix::crossprod(scale) +
+            penalty_pattern(assemblies$scale))
+    )
+    structure <- methods::as(structure, 'generalMatrix')
+    structure@x <- rep.int(-1, length(structure@x))
+    dominant <- Matrix::forceSymmetric(structure + Matrix::Diagonal(
+        nrow(structure), x=diff(structure@p) + 2
+    ), uplo='U')
+    factor <- Matrix::Cholesky(dominant, perm=TRUE, LDL=FALSE, super=FALSE)
+    # A simplicial factor stores one double and one row index per nonzero.
+    12 * length(factor@x)
 }
 
 .cdrgam_gaulss_forcing_tolerance <- function(
@@ -1990,6 +2058,7 @@
     # Newton steps for the rest of the solve.
     newton_failures <- 0L
     newton_steps <- 0L
+    newton_factor <- NULL
     for (iteration in seq_len(maxit)) {
         global_iteration <- mixed_iteration_offset + iteration
         if (is.function(checkpoint)) checkpoint(
@@ -2388,7 +2457,7 @@
             next
         }
         newton <- if (newton_step) .cdrgam_gaulss_newton_step(
-            moments, penalties, gradients, dimensions
+            moments, penalties, gradients, dimensions, newton_factor
         )
         if (newton_step && is.null(newton)) {
             newton_failures <- newton_failures + 1L
@@ -2405,6 +2474,7 @@
             )
         }
         if (!is.null(newton)) {
+            newton_factor <- newton$factor
             newton_failures <- 0L
             newton_steps <- newton_steps + 1L
             steps <- newton$steps
@@ -5383,8 +5453,19 @@
         integer(1)
     ))
     dimension <- sum(vapply(assemblies, `[[`, integer(1), 'dimension'))
+    joint_factor_bytes <- if (identical(requested_inner_algorithm, 'auto')) {
+        .cdrgam_gaulss_joint_factor_bytes(assemblies)
+    }
     control$inner_algorithm <- .cdrgam_gaulss_inner_algorithm(
-        requested_inner_algorithm, dimension
+        requested_inner_algorithm, dimension,
+        factor_bytes=joint_factor_bytes,
+        available_bytes=.cdrgam_memory_availability()$available_bytes
+    )
+    if (!is.null(joint_factor_bytes)) reporter$emit(
+        1L,
+        'inner algorithm selected',
+        algorithm=control$inner_algorithm,
+        joint_factor_megabytes=format(joint_factor_bytes / 1024^2, digits=5)
     )
     gradient_method <- if (qncv) {
         'exact'

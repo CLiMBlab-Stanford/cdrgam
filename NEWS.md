@@ -1,5 +1,17 @@
 # cdrgam (development version)
 
+- The automatic inner algorithm for sparse `gaulss` fits is now `"joint"`,
+  which factors the full penalized Hessian, unless the estimated Cholesky
+  factor would need more than a quarter of the available memory; then it is
+  the matrix-free `"mixed"` algorithm. The estimate comes from one symbolic
+  factorization of the Hessian's sparsity pattern at setup and is reported in
+  the solver trace. Previously models with 256 or more coefficients always
+  used `"mixed"`. On Natural Stories subsets with by-subject IRFs, `"joint"`
+  was about 1.1 times faster per inner solve at 1,458 coefficients and about
+  1.5 times faster at 5,346. Newton steps also reuse the previous factor's
+  symbolic analysis, with a residual check that refactors when the Hessian
+  pattern changes.
+
 - Sparse distributional fits stop the outer smoothing-parameter optimizer
   with the convergence test of mgcv's outer Newton method: the largest
   projected score is at most 5 * `optimizer_relative_tolerance` *

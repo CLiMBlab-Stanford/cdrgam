@@ -80,3 +80,33 @@ stopifnot(
     is.null(newton(list(information=definite$information[1:2]),
         penalties, gradients, dimensions))
 )
+
+# A previous factor is updated numerically and gives the same step; a
+# previous factor whose pattern lacks an entry of the new Hessian is replaced
+# by a fresh factorization instead of giving a wrong step.
+updated <- newton(definite, penalties, gradients, dimensions,
+    previous=step$factor)
+sparse_definite <- definite
+sparse_definite$information$cross <- Matrix::Matrix(
+    c(0.1, 0, 0, 0), 2L, 2L, sparse=TRUE
+)
+sparse_step <- newton(sparse_definite, penalties, gradients, dimensions)
+dense_hessian <- rbind(cbind(diag(2), matrix(0.1, 2, 2)),
+    cbind(matrix(0.1, 2, 2), diag(2)))
+refactored <- newton(definite, penalties, gradients, dimensions,
+    previous=sparse_step$factor)
+stopifnot(
+    close(unlist(updated$steps), unlist(step$steps), 1e-12),
+    close(unlist(refactored$steps),
+        -solve(dense_hessian, unlist(gradients)), 1e-10)
+)
+
+# The joint factor estimate counts at least the nonzeros of the Hessian's
+# lower triangle and at most a dense triangle.
+factor_bytes <- cdrgam:::.cdrgam_gaulss_joint_factor_bytes(assemblies)
+dimension <- sum(vapply(assemblies, `[[`, integer(1), 'dimension'))
+stopifnot(
+    is.finite(factor_bytes),
+    factor_bytes >= 12 * dimension,
+    factor_bytes <= 12 * dimension * (dimension + 1) / 2
+)

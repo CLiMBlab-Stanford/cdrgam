@@ -3769,37 +3769,51 @@
 # lambda_j <- lambda_j r_j the -2 LAML score is zero except for the change of
 # the likelihood Hessian with the coefficients, which the update omits
 # (Wood and Fasiolo, 2017).
-.cdrgam_gaulss_efs_ratios <- function(assemblies, solution, sp) {
+.cdrgam_gaulss_efs_ratios <- function(assemblies, solution, sp, workers=1L) {
     dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
     ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
     beta <- solution$coefficients
-    ratios <- numeric(length(sp))
+    derivatives <- list()
+    penalty_scores <- numeric()
     offset <- 0L
     for (parameter in names(assemblies)) {
         count <- length(assemblies[[parameter]]$penalty_components)
         indices <- offset + seq_len(count)
-        penalty_scores <- .sparse_penalty_logdet_score(
+        penalty_scores <- c(penalty_scores, .sparse_penalty_logdet_score(
             assemblies[[parameter]]$blocks, sp[indices], count
-        )
+        ))
         for (local_index in seq_len(count)) {
             global_index <- offset + local_index
-            derivative <- .cdrgam_distributional_global_penalty(
-                assemblies, ranges, parameter, local_index, sp[[global_index]]
-            )
-            quadratic <- as.numeric(Matrix::crossprod(
-                beta, derivative %*% beta
-            ))
-            trace <- .sparse_logdet_score(
-                solution$factor, derivative, chunk_size=256L
-            )
-            numerator <- penalty_scores[[local_index]] - trace
-            ratios[[global_index]] <- if (quadratic > 0 && numerator > 0) {
-                numerator / quadratic
-            } else if (numerator <= 0) 0 else Inf
+            derivatives[[global_index]] <-
+                .cdrgam_distributional_global_penalty(
+                    assemblies, ranges, parameter, local_index,
+                    sp[[global_index]]
+                )
         }
         offset <- offset + count
     }
-    ratios
+    if (!length(derivatives)) return(numeric())
+    # All traces tr(A^{-1} D_j) in one selected-inverse pass, which groups
+    # penalties that share a support and spreads inverse columns over
+    # `workers`.
+    traces <- .sparse_logdet_scores(
+        solution$factor,
+        derivatives,
+        rep.int(1, length(derivatives)),
+        chunk_size=.cdrgam_sparse_trace_chunk_size(
+            sum(dimensions), workers
+        ),
+        workers=workers
+    )
+    vapply(seq_along(derivatives), function(index) {
+        quadratic <- as.numeric(Matrix::crossprod(
+            beta, derivatives[[index]] %*% beta
+        ))
+        numerator <- penalty_scores[[index]] - traces[[index]]
+        if (quadratic > 0 && numerator > 0) {
+            numerator / quadratic
+        } else if (numerator <= 0) 0 else Inf
+    }, numeric(1))
 }
 
 # Runs extended Fellner-Schall updates rho_j <- rho_j + log(r_j) on the log
@@ -4860,7 +4874,8 @@
             evaluate=function(log_sp) evaluate(log_sp),
             ratios=function(evaluation, log_sp) {
                 .cdrgam_gaulss_efs_ratios(
-                    assemblies, evaluation$solution, exp(log_sp)
+                    assemblies, evaluation$solution, exp(log_sp),
+                    workers=control$gradient_workers
                 )
             },
             log_sp=parameters,

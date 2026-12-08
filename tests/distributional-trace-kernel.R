@@ -76,4 +76,39 @@ stopifnot(
         cache_limit_bytes=0
     ))
 )
+# The Fellner-Schall ratios take all penalty traces in one selected-inverse
+# pass; they must match tracing each penalty on its own, serially or across
+# workers.
+sp <- exp(log_sp)
+dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
+ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
+reference <- numeric()
+offset <- 0L
+for (parameter in names(assemblies)) {
+    count <- length(assemblies[[parameter]]$penalty_components)
+    penalty_scores <- cdrgam:::.sparse_penalty_logdet_score(
+        assemblies[[parameter]]$blocks, sp[offset + seq_len(count)], count
+    )
+    for (local_index in seq_len(count)) {
+        derivative <- cdrgam:::.cdrgam_distributional_global_penalty(
+            assemblies, ranges, parameter, local_index,
+            sp[[offset + local_index]]
+        )
+        numerator <- penalty_scores[[local_index]] -
+            cdrgam:::.sparse_logdet_score(solution$factor, derivative)
+        quadratic <- as.numeric(Matrix::crossprod(
+            solution$coefficients, derivative %*% solution$coefficients
+        ))
+        reference <- c(reference, numerator / quadratic)
+    }
+    offset <- offset + count
+}
+serial <- cdrgam:::.cdrgam_gaulss_efs_ratios(assemblies, solution, sp)
+stopifnot(isTRUE(all.equal(serial, reference, tolerance=1e-10)))
+if (.Platform$OS.type != 'windows') {
+    parallel_ratios <- cdrgam:::.cdrgam_gaulss_efs_ratios(
+        assemblies, solution, sp, workers=2L
+    )
+    stopifnot(isTRUE(all.equal(parallel_ratios, reference, tolerance=1e-10)))
+}
 cat('gaulss trace kernel checks passed\n')

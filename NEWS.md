@@ -1,5 +1,12 @@
 # cdrgam (development version)
 
+- The extended Fellner-Schall warm-up of sparse `gaulss` fits computes the
+  traces of all penalty derivatives in one selected-inverse pass instead of
+  one penalty at a time. On a 32-subject Natural Stories location-scale
+  model with by-subject IRFs, each update's ratios took 14 instead of 25
+  seconds and the warm-up 1,718 instead of 2,023 seconds, with the same
+  criterion.
+
 - The exact REML score of sparse `gaulss` fits no longer forms one likelihood
   Hessian direction matrix per smoothing parameter. Each direction's trace
   against the inverse penalized Hessian is a weighted sum over rows of three

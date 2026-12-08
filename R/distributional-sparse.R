@@ -5642,7 +5642,8 @@
             control$inner_algorithm, 'schur'
         )) control$inner_schur_rank else 0L,
         inner_solver=paste(
-            'streamed sparse', control$inner_algorithm, 'Fisher scoring'
+            'streamed sparse', control$inner_algorithm,
+            .cdrgam_gaulss_inner_method(control$inner_algorithm)
         )
     )
     checkpoint_signature <- .cdrgam_distributional_checkpoint_signature(
@@ -5831,13 +5832,22 @@
                 if (qncv) {
                     paste(
                         '(streamed', control$inner_algorithm,
-                        'Fisher scoring, low-rank leave-out',
+                        paste0(
+                            .cdrgam_gaulss_inner_method(
+                                control$inner_algorithm
+                            ), ','
+                        ),
+                        'low-rank leave-out',
                         'updates, exact-score BFGS)'
                     )
                 } else if (control$warmup %in% c('efs', 'stochastic')) {
                     paste(
                         '(streamed', control$inner_algorithm,
-                        'Fisher scoring,',
+                        paste0(
+                            .cdrgam_gaulss_inner_method(
+                                control$inner_algorithm
+                            ), ','
+                        ),
                         if (identical(control$warmup, 'efs')) {
                             'extended Fellner-Schall'
                         } else 'matrix-free stochastic',
@@ -5846,7 +5856,12 @@
                 } else {
                     paste(
                         '(streamed', control$inner_algorithm,
-                        'Fisher scoring, exact-score BFGS)'
+                        paste0(
+                            .cdrgam_gaulss_inner_method(
+                                control$inner_algorithm
+                            ), ','
+                        ),
+                        'exact-score BFGS)'
                     )
                 }
             )
@@ -6194,4 +6209,13 @@ summary.cdrgam_distributional_sparse <- function(
     }
     attr(traces, 'kept_columns') <- length(shared)
     traces
+}
+
+# Names the inner coefficient method of a sparse gaulss algorithm for solver
+# labels. The joint algorithm follows Fisher scoring with direct Newton steps
+# on the observed Hessian; the others use Fisher scoring only.
+.cdrgam_gaulss_inner_method <- function(algorithm) {
+    if (identical(algorithm, 'joint')) {
+        'Fisher scoring with Newton steps'
+    } else 'Fisher scoring'
 }

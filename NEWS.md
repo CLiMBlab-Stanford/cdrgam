@@ -3,7 +3,9 @@
 - The solver line in summaries of sparse `gaulss` fits names the warm-up
   that ran. It said "matrix-free stochastic warm-up" for every fit with
   hybrid gradients, including those warmed up with extended Fellner-Schall
-  updates, the default since that warm-up was added.
+  updates, the default since that warm-up was added. Solver labels and the
+  solver trace also describe the `"joint"` inner algorithm as Fisher scoring
+  with Newton steps, which it has used since direct Newton steps were added.
 
 - Sparse `gaulss` fits cache their design when 1.25 times its projected
   size fits in a quarter of available memory, instead of a tenth. On the

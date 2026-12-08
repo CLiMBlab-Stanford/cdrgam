@@ -1,5 +1,15 @@
 # cdrgam (development version)
 
+- Sparse `gaulss` fits with a cached design build each moment worker's
+  row-range split once and keep it for later Newton iterations, compute the
+  moment gradients from that split, and form linear predictors in one
+  product. Previously every iteration cut its rows out of the cached design,
+  its column split, and its row groups again. On a 32-subject Natural
+  Stories location-scale model with by-subject IRFs, one moments pass took
+  1.5 instead of 1.9 seconds and the fit 1,320 instead of 1,559 seconds,
+  with the same criterion. The kept splits hold one more copy of the cached
+  design while workers are used.
+
 - Cached designs of sparse `gaulss` fits group the rows of their sparse
   columns by column pattern and store each group's columns as a dense block,
   so weighted cross products multiply group by group with BLAS. In grouped

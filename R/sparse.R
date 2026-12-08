@@ -74,6 +74,19 @@
     )
 }
 
+# Returns crossprod(X, v) for the design behind a column split.
+.sparse_split_vector_crossprod <- function(split, v) {
+    if (!is.null(split$X)) return(as.numeric(Matrix::crossprod(split$X, v)))
+    output <- numeric(split$columns)
+    output[split$dense] <- as.numeric(crossprod(split$dense_block, v))
+    if (length(split$sparse)) {
+        output[split$sparse] <- as.numeric(
+            Matrix::crossprod(split$sparse_block, v)
+        )
+    }
+    output
+}
+
 # Restricts row groups to a subset of rows. Each present group keeps the rows
 # of its dense block that fall in `rows`, in the order of `rows`, and records
 # their positions within the subset.

@@ -213,8 +213,10 @@
     # The cache holds each design and its column split for the moment
     # kernel, whose dense block repeats the dense columns as a base matrix.
     # Row groups store the sparse columns again as dense blocks, which take
-    # at most about as much memory as the sparse chunk itself.
-    projected_bytes <- sum(vapply(sample, function(chunk) {
+    # at most about as much memory as the sparse chunk itself. With several
+    # moment workers, the kept row-range splits hold one more copy of the
+    # split and its groups, so the projection counts the cache twice.
+    projected_bytes <- 2 * sum(vapply(sample, function(chunk) {
         2 * utils::object.size(chunk) + utils::object.size(
             .sparse_column_split(chunk)$dense_block
         )
@@ -230,6 +232,7 @@
             assembly$cached_split <- .sparse_column_split(
                 assembly$cached_design, row_groups=TRUE
             )
+            assembly$split_store <- new.env(parent=emptyenv())
             assembly
         })
     }
@@ -280,6 +283,8 @@
     )
     # Cached designs carry a column split, so each information product reuses
     # the dense block instead of rebuilding it from the sparse design.
+    # Row-range splits are built once, before workers fork, and kept on the
+    # assembly's split store for later iterations.
     information_design <- function(assembly, X, rows) {
         split <- assembly$cached_split
         if (is.null(split)) return(X)
@@ -287,7 +292,22 @@
                 identical(rows, seq_len(split$rows))) {
             return(split)
         }
-        .sparse_column_split_rows(split, rows)
+        store <- assembly$split_store
+        key <- paste(rows[[1L]], rows[[length(rows)]], length(rows))
+        if (is.environment(store) && !is.null(store[[key]])) {
+            return(store[[key]])
+        }
+        part <- .sparse_column_split_rows(split, rows)
+        if (is.environment(store)) assign(key, part, envir=store)
+        part
+    }
+    gradient_part <- function(assembly, X, rows, score) {
+        if (is.null(assembly$cached_split)) {
+            return(as.numeric(Matrix::crossprod(X, score)))
+        }
+        .sparse_split_vector_crossprod(
+            information_design(assembly, NULL, rows), score
+        )
     }
     evaluate <- function(local_batches) {
         location_gradient <- if (use_location) numeric(location$dimension)
@@ -296,10 +316,10 @@
         scale_sum <- .sparse_pairwise_sum()
         cross_sum <- .sparse_pairwise_sum()
         for (rows in local_batches) {
-        X_location <- if (use_location) {
+        X_location <- if (use_location && is.null(location$cached_split)) {
             .cdrgam_sparse_design_chunk(location, rows)
         }
-        X_scale <- if (use_scale) {
+        X_scale <- if (use_scale && is.null(scale$cached_split)) {
             .cdrgam_sparse_design_chunk(scale, rows)
         }
         sigma_rows <- sigma[rows]
@@ -308,9 +328,8 @@
         weight_rows <- weights[rows]
         if (use_location) {
             location_score <- weight_rows * (-residual_rows / sigma_rows^2)
-            location_gradient <- location_gradient + as.numeric(
-                Matrix::crossprod(X_location, location_score)
-            )
+            location_gradient <- location_gradient +
+                gradient_part(location, X_location, rows, location_score)
             if (isTRUE(include_information)) {
                 location_part <- .sparse_chunk_crossprod(
                     information_design(location, X_location, rows),
@@ -323,9 +342,8 @@
             scale_score <- weight_rows * q_rows * (
                 1 / sigma_rows - residual_rows^2 / sigma_rows^3
             )
-            scale_gradient <- scale_gradient + as.numeric(
-                Matrix::crossprod(X_scale, scale_score)
-            )
+            scale_gradient <- scale_gradient +
+                gradient_part(scale, X_scale, rows, scale_score)
             if (isTRUE(include_information)) {
                 scale_part <- if (isTRUE(include_observed)) {
                     scale_weight <- weight_rows * (
@@ -401,6 +419,25 @@
                 )
             })
         )
+    }
+    if (cached) {
+        # Keep only the current row ranges, so trying another worker count
+        # does not leave a second copy of the design.
+        batches <- unlist(groups, recursive=FALSE)
+        keys <- vapply(batches, function(batch) {
+            paste(batch[[1L]], batch[[length(batch)]], length(batch))
+        }, character(1))
+        for (assembly in list(location, scale)) {
+            store <- assembly$split_store
+            if (is.environment(store)) {
+                stale <- setdiff(ls(store, all.names=TRUE), keys)
+                if (length(stale)) rm(list=stale, envir=store)
+            }
+        }
+        for (batch in batches) {
+            if (use_location) information_design(location, NULL, batch)
+            if (use_scale) information_design(scale, NULL, batch)
+        }
     }
     parts <- if (workers > 1L && .Platform$OS.type != 'windows') {
         .cdrgam_with_blas_threads(blas_threads, suppressWarnings(

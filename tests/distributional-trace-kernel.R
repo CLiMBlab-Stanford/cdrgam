@@ -111,4 +111,38 @@ if (.Platform$OS.type != 'windows') {
     )
     stopifnot(isTRUE(all.equal(parallel_ratios, reference, tolerance=1e-10)))
 }
+# Cached designs give the same moments as streamed chunks, for one worker and
+# for two workers whose row-range splits are built once and kept on the
+# assembly. A later call with another worker count drops the stale ranges.
+cache <- cdrgam:::.cdrgam_distributional_cache_designs(assemblies)
+if (cache$enabled) {
+    q <- exp(solution$linear_predictors[, 'scale'])
+    moments <- function(A, workers) cdrgam:::.cdrgam_gaulss_sparse_moments(
+        A, solution$coefficients, b + q, q, solution$residuals,
+        solution$prior_weights, include_observed=TRUE, workers=workers
+    )
+    streamed <- moments(assemblies, 1L)
+    close <- function(a, b) all(vapply(names(b), function(name) {
+        x <- as.matrix(a[[name]])
+        y <- as.matrix(b[[name]])
+        max(abs(x - y)) <= 1e-10 * max(1, abs(y))
+    }, logical(1)))
+    stopifnot(
+        close(moments(cache$assemblies, 1L)$information, streamed$information),
+        close(moments(cache$assemblies, 1L)$gradients, streamed$gradients)
+    )
+    if (.Platform$OS.type != 'windows') {
+        two <- moments(cache$assemblies, 2L)
+        stopifnot(
+            close(two$information, streamed$information),
+            close(two$gradients, streamed$gradients),
+            length(ls(cache$assemblies$location$split_store)) == 2L
+        )
+        three <- moments(cache$assemblies, 3L)
+        stopifnot(
+            close(three$information, streamed$information),
+            length(ls(cache$assemblies$location$split_store)) == 3L
+        )
+    }
+}
 cat('gaulss trace kernel checks passed\n')

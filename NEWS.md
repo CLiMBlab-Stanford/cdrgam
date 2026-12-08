@@ -1,5 +1,12 @@
 # cdrgam (development version)
 
+- When the first inner solve of a sparse `gaulss` fit is rejected, the
+  outer optimizer no longer stops with "Initial trust-optimizer objective is
+  invalid". It retries from the best earlier accepted point, then from
+  heavier smoothing (log smoothing parameters raised by 2, 4, and 8, capped
+  at the upper bound), and reports each attempt in the solver trace. If no
+  start is accepted, the error lists the rejection reason for every attempt.
+
 - The automatic inner algorithm for sparse `gaulss` fits is now `"joint"`,
   which factors the full penalized Hessian, unless the estimated Cholesky
   factor would need more than a quarter of the available memory; then it is

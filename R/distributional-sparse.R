@@ -5130,6 +5130,11 @@
             is.finite(checkpoint_state$best_criterion)
         if (use_optimizer_state) {
             parameters <- as.numeric(saved_optimizer_state$parameters)
+        } else {
+            parameters <- .cdrgam_gaulss_recover_start(
+                parameters, evaluate, upper_bound,
+                best_parameters=best_parameters, reporter=reporter
+            )
         }
         optimization <- .safeguarded_outer_bfgs(
             par=parameters,
@@ -5924,5 +5929,50 @@ summary.cdrgam_distributional_sparse <- function(
         re.test=re.test,
         all.coefficients=all.coefficients,
         ...
+    )
+}
+
+# Choose a starting point whose inner solve is accepted. When the first solve
+# at `parameters` is rejected, try the best earlier accepted point, then
+# heavier smoothing (larger log smoothing parameters), which strengthens the
+# penalty and improves conditioning of the inner problem. Stop with every
+# rejection reason when no candidate is accepted.
+.cdrgam_gaulss_recover_start <- function(parameters, evaluate, upper,
+        best_parameters=NULL, shifts=c(2, 4, 8), reporter=NULL) {
+    accepted <- function(value) {
+        !is.null(value$solution) && length(value$criterion) == 1L &&
+            is.finite(value$criterion)
+    }
+    first <- evaluate(parameters)
+    if (accepted(first)) return(parameters)
+    reasons <- paste0('start: ', first$invalid_reason)
+    candidates <- list()
+    if (!is.null(best_parameters) &&
+            length(best_parameters) == length(parameters) &&
+            all(is.finite(best_parameters)) &&
+            !identical(as.numeric(best_parameters), as.numeric(parameters))) {
+        candidates[['best earlier point']] <- as.numeric(best_parameters)
+    }
+    for (shift in shifts) {
+        candidates[[paste0('smoothing +', shift)]] <-
+            pmin(parameters + shift, upper)
+    }
+    for (label in names(candidates)) {
+        candidate <- candidates[[label]]
+        value <- evaluate(candidate)
+        ok <- accepted(value)
+        if (!is.null(reporter)) reporter$emit(
+            1L,
+            'outer start recovery',
+            candidate=label,
+            accepted=ok
+        )
+        if (ok) return(candidate)
+        reasons <- c(reasons, paste0(label, ': ', value$invalid_reason))
+    }
+    stop(
+        'No starting smoothing parameters gave an accepted inner solve. ',
+        paste(reasons, collapse=' | '),
+        call.=FALSE
     )
 }

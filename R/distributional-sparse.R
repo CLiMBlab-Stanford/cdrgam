@@ -221,9 +221,13 @@
             .sparse_column_split(chunk)$dense_block
         )
     }, numeric(1))) * observation_count / sample_count
+    # The cache replaces rebuilding every design chunk in every moments pass,
+    # which on large designs costs about 20 times as long as a cached pass.
+    # The projection already overstates the cache, so a quarter of available
+    # memory leaves room for the factor, traces, and workers.
     memory <- .cdrgam_memory_availability()
     enabled <- is.finite(memory$available_bytes) &&
-        1.25 * projected_bytes <= 0.1 * memory$available_bytes
+        1.25 * projected_bytes <= 0.25 * memory$available_bytes
     if (enabled) {
         assemblies <- lapply(assemblies, function(assembly) {
             assembly$cached_design <- .cdrgam_sparse_design_chunk(

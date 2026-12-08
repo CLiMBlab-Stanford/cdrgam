@@ -1,5 +1,12 @@
 # cdrgam (development version)
 
+- Sparse `gaulss` fits cache their design when 1.25 times its projected
+  size fits in a quarter of available memory, instead of a tenth. On the
+  full Natural Stories training set (171 subjects, 386,249 responses), a
+  nonlinear, nonstationary location-scale model projected 17.5 GB against
+  187 GB available and ran uncached, taking 60 seconds per moments pass;
+  a smaller cached model took 3 seconds.
+
 - Sparse `gaulss` fits with a cached design build each moment worker's
   row-range split once and keep it for later Newton iterations, compute the
   moment gradients from that split, and form linear predictors in one

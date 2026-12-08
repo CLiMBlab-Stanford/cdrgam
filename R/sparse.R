@@ -1743,7 +1743,8 @@
         penalty_scores,
         likelihood_derivatives,
         quadratic_scale=1,
-        trace_workers=1L
+        trace_workers=1L,
+        likelihood_traces=NULL
 ) {
     if (!length(penalty_derivatives) ||
             length(penalty_derivatives) != length(penalty_scores)) {
@@ -1760,34 +1761,58 @@
         right_hand_sides
     ))
     solve_seconds <- proc.time()[['elapsed']] - started
-    started <- proc.time()[['elapsed']]
-    likelihood <- likelihood_derivatives(coefficient_derivatives)
-    likelihood_seconds <- proc.time()[['elapsed']] - started
-    direction_workers <- attr(likelihood, 'direction_workers', exact=TRUE)
-    design_cache_bytes <- attr(likelihood, 'design_cache_bytes', exact=TRUE)
-    if (length(likelihood) != length(penalty_derivatives)) {
-        stop('The likelihood derivative kernel returned the wrong batch size')
-    }
-    system_derivatives <- Map(function(likelihood_part, penalty_part) {
-        Matrix::forceSymmetric(
-            likelihood_part + penalty_part,
-            uplo='U'
-        )
-    }, likelihood, penalty_derivatives)
     dimension <- nrow(penalty_derivatives[[1L]])
     trace_chunk_size <- .cdrgam_sparse_trace_chunk_size(
         dimension, trace_workers
     )
+    # A trace kernel gives tr(A^{-1} dH_k) directly; the selected-inverse
+    # pass then needs only the sparse penalty derivatives.
     started <- proc.time()[['elapsed']]
-    determinant_scores <- .sparse_logdet_scores(
-        factor,
-        system_derivatives,
-        rep.int(1, length(system_derivatives)),
-        supports=rep(list(seq_len(dimension)), length(system_derivatives)),
-        chunk_size=trace_chunk_size,
-        workers=trace_workers
-    )
-    trace_seconds <- proc.time()[['elapsed']] - started
+    traced <- if (is.null(likelihood_traces)) NULL else {
+        likelihood_traces(coefficient_derivatives)
+    }
+    if (!is.null(traced)) {
+        likelihood_seconds <- proc.time()[['elapsed']] - started
+        if (length(traced) != length(penalty_derivatives)) {
+            stop('The likelihood trace kernel returned the wrong batch size')
+        }
+        started <- proc.time()[['elapsed']]
+        determinant_scores <- as.numeric(traced) + .sparse_logdet_scores(
+            factor,
+            penalty_derivatives,
+            rep.int(1, length(penalty_derivatives)),
+            chunk_size=trace_chunk_size,
+            workers=trace_workers
+        )
+        trace_seconds <- proc.time()[['elapsed']] - started
+        direction_workers <- 1
+        design_cache_bytes <- 0
+    } else {
+        started <- proc.time()[['elapsed']]
+        likelihood <- likelihood_derivatives(coefficient_derivatives)
+        likelihood_seconds <- proc.time()[['elapsed']] - started
+        direction_workers <- attr(likelihood, 'direction_workers', exact=TRUE)
+        design_cache_bytes <- attr(likelihood, 'design_cache_bytes', exact=TRUE)
+        if (length(likelihood) != length(penalty_derivatives)) {
+            stop('The likelihood derivative kernel returned the wrong batch size')
+        }
+        system_derivatives <- Map(function(likelihood_part, penalty_part) {
+            Matrix::forceSymmetric(
+                likelihood_part + penalty_part,
+                uplo='U'
+            )
+        }, likelihood, penalty_derivatives)
+        started <- proc.time()[['elapsed']]
+        determinant_scores <- .sparse_logdet_scores(
+            factor,
+            system_derivatives,
+            rep.int(1, length(system_derivatives)),
+            supports=rep(list(seq_len(dimension)), length(system_derivatives)),
+            chunk_size=trace_chunk_size,
+            workers=trace_workers
+        )
+        trace_seconds <- proc.time()[['elapsed']] - started
+    }
     started <- proc.time()[['elapsed']]
     output <- vapply(seq_along(penalty_derivatives), function(index) {
         as.numeric(Matrix::crossprod(

@@ -1,5 +1,18 @@
 # cdrgam (development version)
 
+- The exact REML score of sparse `gaulss` fits no longer forms one likelihood
+  Hessian direction matrix per smoothing parameter. Each direction's trace
+  against the inverse penalized Hessian is a weighted sum over rows of three
+  per-row quadratic forms, computed once per score from inverse columns on
+  each row chunk's support, so all directions share one pass over the data.
+  The selected-inverse pass then covers only the penalty supports. On a
+  32-subject Natural Stories location-scale model with by-subject IRFs (5,346
+  coefficients, 26 smoothing parameters, 4 cores), one exact score fell from
+  about 94 to 29 seconds and the whole fit from 3,737 to 2,869 seconds, with
+  the same criterion and evaluation count. When the shared inverse columns would exceed a
+  quarter of available memory, the score uses the direction matrices as
+  before.
+
 - When the first inner solve of a sparse `gaulss` fit is rejected, the
   outer optimizer no longer stops with "Initial trust-optimizer objective is
   invalid". It retries from the best earlier accepted point, then from

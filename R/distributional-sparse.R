@@ -3747,7 +3747,19 @@
                 workers=trace_workers
             )
         },
-        trace_workers=trace_workers
+        trace_workers=trace_workers,
+        likelihood_traces=if (isTRUE(getOption(
+                'cdrgam.gaulss_trace_kernel', TRUE))) {
+            function(coefficient_derivatives) {
+                .cdrgam_gaulss_likelihood_traces(
+                    assemblies,
+                    solution,
+                    solution$factor,
+                    coefficient_derivatives,
+                    .cdrgam_gaulss_b(family)
+                )
+            }
+        }
     )
 }
 
@@ -5975,4 +5987,149 @@ summary.cdrgam_distributional_sparse <- function(
         paste(reasons, collapse=' | '),
         call.=FALSE
     )
+}
+
+# Returns tr(A^{-1} dH_k) for the gaulss likelihood Hessian directions without
+# forming dH_k. Each dH_k has blocks X_l' diag(u_k) X_l, X_l' diag(v_k) X_s,
+# and X_s' diag(w_k) X_s, so with Z = A^{-1}
+#   tr(Z dH_k) = sum_i u_ki a_i + 2 v_ki c_i + w_ki s_i,
+# where a_i = x_li' Z_ll x_li, c_i = x_li' Z_ls x_si, and s_i = x_si' Z_ss x_si.
+# The row forms need Z only on each row chunk's column support. Columns used
+# by several chunks are solved once and kept; the others are solved with
+# their chunk, so the kernel needs about one solve per coefficient and one
+# pass over the data for all directions. Returns NULL when the kept columns
+# would exceed `cache_limit_bytes`.
+.cdrgam_gaulss_likelihood_traces <- function(
+        assemblies, solution, factor, coefficient_derivatives, b,
+        cache_limit_bytes=NULL
+) {
+    dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
+    location_dimension <- dimensions[['location']]
+    dimension <- sum(dimensions)
+    coefficient_derivatives <- as.matrix(coefficient_derivatives)
+    if (nrow(coefficient_derivatives) != dimension) {
+        stop('Coefficient derivatives do not match the joint sparse system')
+    }
+    observation_count <- assemblies$location$observation_count
+    chunk_size <- min(
+        observation_count,
+        assemblies$location$crossprod_chunk_size,
+        assemblies$scale$crossprod_chunk_size
+    )
+    starts <- seq.int(1L, observation_count, by=chunk_size)
+    chunk_rows <- function(start) {
+        start:min(observation_count, start + chunk_size - 1L)
+    }
+    chunk_design <- function(rows) lapply(assemblies, function(assembly) {
+        methods::as(
+            .cdrgam_sparse_design_chunk(assembly, rows), 'CsparseMatrix'
+        )
+    })
+    used_columns <- function(X) which(diff(X@p) > 0L)
+    supports <- lapply(starts, function(start) {
+        X <- chunk_design(chunk_rows(start))
+        c(used_columns(X$location),
+            location_dimension + used_columns(X$scale))
+    })
+    frequency <- tabulate(unlist(supports, use.names=FALSE), nbins=dimension)
+    shared <- which(frequency > 1L)
+    limit <- if (is.null(cache_limit_bytes)) {
+        memory <- .cdrgam_memory_availability()
+        if (is.finite(memory$available_bytes)) {
+            0.25 * memory$available_bytes
+        } else 2^31
+    } else cache_limit_bytes
+    if (8 * as.double(dimension) * length(shared) > limit) return(NULL)
+    unit <- function(columns) Matrix::sparseMatrix(
+        i=columns, j=seq_along(columns), x=1,
+        dims=c(dimension, length(columns))
+    )
+    shared_inverse <- if (length(shared)) {
+        as.matrix(.cdr_factor_solve(factor, unit(shared)))
+    } else matrix(0, dimension, 0L)
+
+    ranges <- list(
+        location=seq_len(location_dimension),
+        scale=location_dimension + seq_len(dimensions[['scale']])
+    )
+    location_directions <- coefficient_derivatives[
+        ranges$location, , drop=FALSE
+    ]
+    scale_directions <- coefficient_derivatives[ranges$scale, , drop=FALSE]
+    q <- exp(solution$linear_predictors[, 'scale'])
+    sigma <- b + q
+    residual <- solution$residuals
+    weights <- solution$prior_weights
+    traces <- numeric(ncol(coefficient_derivatives))
+    for (index in seq_along(starts)) {
+        rows <- chunk_rows(starts[[index]])
+        support <- supports[[index]]
+        if (!length(support)) next
+        X <- chunk_design(rows)
+        kept <- frequency[support] > 1L
+        inverse <- matrix(0, length(support), length(support))
+        if (any(kept)) {
+            inverse[, kept] <- shared_inverse[
+                support, match(support[kept], shared), drop=FALSE
+            ]
+        }
+        if (any(!kept)) {
+            inverse[, !kept] <- as.matrix(
+                .cdr_factor_solve(factor, unit(support[!kept]))
+            )[support, , drop=FALSE]
+        }
+        is_location <- support <= location_dimension
+        X_location <- as.matrix(X$location[, support[is_location], drop=FALSE])
+        X_scale <- as.matrix(X$scale[
+            , support[!is_location] - location_dimension, drop=FALSE
+        ])
+        a <- rowSums(
+            (X_location %*% inverse[is_location, is_location, drop=FALSE]) *
+                X_location
+        )
+        c_form <- rowSums(
+            (X_location %*% inverse[is_location, !is_location, drop=FALSE]) *
+                X_scale
+        )
+        s <- rowSums(
+            (X_scale %*% inverse[!is_location, !is_location, drop=FALSE]) *
+                X_scale
+        )
+        d_location <- as.matrix(X$location %*% location_directions)
+        d_scale <- as.matrix(X$scale %*% scale_directions)
+        q_rows <- q[rows]
+        sigma_rows <- sigma[rows]
+        residual_rows <- residual[rows]
+        weight_rows <- weights[rows]
+        location_scale_weight <- -2 * weight_rows * q_rows / sigma_rows^3
+        cross_scale_weight <- 2 * weight_rows * (
+            q_rows * residual_rows / sigma_rows^3 -
+                3 * q_rows^2 * residual_rows / sigma_rows^4
+        )
+        scale_residual_weight <- weight_rows * (
+            -2 * q_rows * residual_rows / sigma_rows^3 +
+                6 * q_rows^2 * residual_rows / sigma_rows^4
+        )
+        scale_q_weight <- weight_rows * (
+            1 / sigma_rows - 3 * q_rows / sigma_rows^2 -
+                residual_rows^2 / sigma_rows^3 +
+                2 * q_rows^2 / sigma_rows^3 +
+                9 * q_rows * residual_rows^2 / sigma_rows^4 -
+                12 * q_rows^2 * residual_rows^2 / sigma_rows^5
+        )
+        # Per-row weights of the three blocks for every direction; a vector
+        # times a matrix recycles down each column.
+        location_weight <- location_scale_weight * d_scale
+        cross_weight <- location_scale_weight * d_location +
+            cross_scale_weight * d_scale
+        scale_weight <- -scale_residual_weight * d_location +
+            scale_q_weight * q_rows * d_scale
+        traces <- traces + as.numeric(
+            crossprod(a, location_weight) +
+                2 * crossprod(c_form, cross_weight) +
+                crossprod(s, scale_weight)
+        )
+    }
+    attr(traces, 'kept_columns') <- length(shared)
+    traces
 }

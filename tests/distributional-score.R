@@ -419,6 +419,9 @@ if (.Platform$OS.type != 'windows') {
         cdrgam:::.cdrgam_r_memory()
     ), na.rm=TRUE)
     options(cdrgam.memory_limit_bytes=process_rss + 1024^3)
+    # The worker and design-cache plumbing below belongs to the
+    # direction-matrix path, which the trace kernel otherwise replaces.
+    previous_kernel <- options(cdrgam.gaulss_trace_kernel=FALSE)
     concurrent <- cdrgam:::.cdrgam_gaulss_sparse_score(
         assemblies, retained$solution, exp(log_sp), family, workers=2L
     )
@@ -428,6 +431,7 @@ if (.Platform$OS.type != 'windows') {
         assemblies, retained$solution, exp(log_sp), family, workers=2L
     )
     options(cdrgam.memory_limit_bytes=previous_memory_limit)
+    options(previous_kernel)
     streamed_timing <- attr(streamed, 'score_plan')$batch_timings[[1L]]
     stopifnot(
         isTRUE(all.equal(

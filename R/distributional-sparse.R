@@ -6297,3 +6297,155 @@ summary.cdrgam_distributional_sparse <- function(
         'Fisher scoring with Newton steps'
     } else 'Fisher scoring'
 }
+
+# Partial derivatives of the gaulss negative log-likelihood per observation,
+#   f(mu, eta) = w * (log(sigma) + r^2 / (2 * sigma^2)),
+#   r = y - mu, sigma = b + exp(eta),
+# with `m` derivatives in mu and `n` in eta. Every eta derivative of sigma is
+# q = exp(eta), so the eta derivatives of h(sigma) are
+#   sum_k S(n, k) h^(k)(sigma) q^k
+# with S the Stirling numbers of the second kind. The mu derivatives of
+# r^2 / 2 are -r, 1, and then 0.
+.cdrgam_gaulss_row_derivative <- function(m, n, residual, q, b, weights) {
+    sigma <- b + q
+    stirling <- list(1, c(1, 1), c(1, 3, 1), c(1, 7, 6, 1))
+    composed <- function(derivative) {
+        if (n == 0L) return(derivative(0L))
+        Reduce(`+`, lapply(seq_len(n), function(k) {
+            stirling[[n]][[k]] * derivative(k) * q^k
+        }))
+    }
+    log_sigma <- function(k) {
+        if (k == 0L) log(sigma) else (-1)^(k - 1L) * factorial(k - 1L) / sigma^k
+    }
+    inverse_square <- function(k) {
+        (-1)^k * factorial(k + 1L) / sigma^(k + 2L)
+    }
+    residual_factor <- switch(
+        as.character(m), '0'=residual^2 / 2, '1'=-residual, '2'=1, 0
+    )
+    value <- residual_factor * composed(inverse_square)
+    if (m == 0L) value <- value + composed(log_sigma)
+    weights * value
+}
+
+# The exact Hessian of the -2 LAML criterion
+#   V(rho) = -2 l(beta) + beta' S beta + log|H| - log|S|_+
+# with respect to log smoothing parameters rho, for a gaulss solution at
+# smoothing parameters `sp`. This dense reference forms full design and
+# inverse matrices, so it is for small problems and tests. With
+# D_k = lambda_k S_k, Z = H^-1, beta_k = -Z D_k beta, and L(v) the change of
+# the likelihood Hessian along a coefficient change v,
+#   dH_k = D_k + L(beta_k),
+#   beta_jk = -Z (dH_j beta_k + D_k beta_j + delta_jk D_k beta),
+#   d2H_jk = delta_jk D_k + L(beta_jk) + L2(beta_j, beta_k),
+#   V_jk = delta_jk beta' D_k beta + 2 beta_j' D_k beta
+#        + tr(Z d2H_jk) - tr(Z dH_j Z dH_k) - P_jk,
+# where L2 is the second-order change of the likelihood Hessian and P the
+# Hessian of log|S|_+.
+.cdrgam_gaulss_outer_hessian_reference <- function(
+        assemblies, solution, sp, family
+) {
+    b <- .cdrgam_gaulss_b(family)
+    dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
+    ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
+    rows <- seq_len(assemblies$location$observation_count)
+    designs <- lapply(assemblies, function(assembly) {
+        as.matrix(.cdrgam_sparse_design_chunk(assembly, rows))
+    })
+    residual <- solution$residuals
+    q <- exp(solution$linear_predictors[, 'scale'])
+    weights <- solution$prior_weights
+    derivative <- function(m, n) {
+        .cdrgam_gaulss_row_derivative(m, n, residual, q, b, weights)
+    }
+    parameters <- c('location', 'scale')
+    # Row weights of a likelihood Hessian whose (a, b) block has per-row
+    # weight `weight(a, b)`, assembled as a dense joint matrix.
+    assemble <- function(weight) {
+        blocks <- lapply(parameters, function(a) lapply(parameters, function(c) {
+            crossprod(designs[[a]], weight(a, c) * designs[[c]])
+        }))
+        rbind(
+            cbind(blocks[[1L]][[1L]], blocks[[1L]][[2L]]),
+            cbind(blocks[[2L]][[1L]], blocks[[2L]][[2L]])
+        )
+    }
+    order <- function(...) {
+        labels <- c(...)
+        c(sum(labels == 'location'), sum(labels == 'scale'))
+    }
+    row_derivative <- function(...) {
+        counts <- order(...)
+        derivative(counts[[1L]], counts[[2L]])
+    }
+    predictor_change <- function(v) lapply(stats::setNames(parameters,
+        parameters), function(a) as.numeric(designs[[a]] %*% v[ranges[[a]]]))
+    first_change <- function(v) {
+        change <- predictor_change(v)
+        assemble(function(a, c) {
+            row_derivative(a, c, 'location') * change$location +
+                row_derivative(a, c, 'scale') * change$scale
+        })
+    }
+    second_change <- function(u, v) {
+        left <- predictor_change(u)
+        right <- predictor_change(v)
+        assemble(function(a, c) {
+            total <- 0
+            for (d in parameters) for (e in parameters) {
+                total <- total + row_derivative(a, c, d, e) *
+                    left[[d]] * right[[e]]
+            }
+            total
+        })
+    }
+    counts <- vapply(assemblies, function(assembly) {
+        length(assembly$penalty_components)
+    }, integer(1))
+    tasks <- unlist(lapply(names(assemblies), function(parameter) {
+        lapply(seq_len(counts[[parameter]]), function(index) {
+            list(parameter=parameter, index=index)
+        })
+    }), recursive=FALSE)
+    count <- length(tasks)
+    penalties <- lapply(seq_len(count), function(k) {
+        as.matrix(.cdrgam_distributional_global_penalty(
+            assemblies, ranges, tasks[[k]]$parameter, tasks[[k]]$index, sp[[k]]
+        ))
+    })
+    likelihood <- assemble(function(a, c) row_derivative(a, c))
+    hessian <- likelihood + Reduce(`+`, penalties)
+    inverse <- solve(hessian)
+    beta <- solution$coefficients
+    betas <- lapply(penalties, function(D) -as.numeric(inverse %*% (D %*% beta)))
+    first <- lapply(seq_len(count), function(k) {
+        penalties[[k]] + first_change(betas[[k]])
+    })
+    products <- lapply(first, function(dH) inverse %*% dH)
+    penalty_hessian <- matrix(0, count, count)
+    offset <- 0L
+    for (parameter in names(assemblies)) {
+        indices <- offset + seq_len(counts[[parameter]])
+        penalty_hessian[indices, indices] <- .sparse_penalty_logdet_derivatives(
+            assemblies[[parameter]]$blocks, sp[indices], counts[[parameter]]
+        )$hessian
+        offset <- offset + counts[[parameter]]
+    }
+    output <- matrix(0, count, count)
+    for (j in seq_len(count)) for (k in seq_len(j)) {
+        diagonal <- j == k
+        beta_jk <- -as.numeric(inverse %*% (
+            first[[j]] %*% betas[[k]] + penalties[[k]] %*% betas[[j]] +
+                (if (diagonal) penalties[[k]] %*% beta else 0)
+        ))
+        second <- first_change(beta_jk) + second_change(betas[[j]], betas[[k]])
+        if (diagonal) second <- second + penalties[[k]]
+        value <- (if (diagonal) sum(beta * (penalties[[k]] %*% beta)) else 0) +
+            2 * sum(betas[[j]] * (penalties[[k]] %*% beta)) +
+            sum(inverse * second) - sum(products[[j]] * t(products[[k]])) -
+            penalty_hessian[j, k]
+        output[j, k] <- output[k, j] <- value
+    }
+    output
+}

@@ -1,0 +1,130 @@
+library(cdrgam)
+
+# The per-row derivatives of the gaulss negative log-likelihood match
+# symbolic differentiation up to fourth order.
+row_derivative <- cdrgam:::.cdrgam_gaulss_row_derivative
+b <- 0.01
+y <- c(0.3, -1.2, 2.1)
+mu <- c(0.1, 0.4, -0.5)
+eta <- c(-0.7, 0.2, 1.1)
+w <- c(1, 2, 0.5)
+negative_ll <- quote(w * (log(b + exp(eta)) + (y - mu)^2 /
+    (2 * (b + exp(eta))^2)))
+for (m in 0:4) for (n in 0:(4 - m)) {
+    expression <- negative_ll
+    for (i in seq_len(m)) expression <- stats::D(expression, 'mu')
+    for (i in seq_len(n)) expression <- stats::D(expression, 'eta')
+    symbolic <- eval(expression, list(w=w, b=b, eta=eta, y=y, mu=mu))
+    computed <- row_derivative(m, n, y - mu, exp(eta), b, w)
+    if (length(symbolic) == 1L) symbolic <- rep(symbolic, length(y))
+    stopifnot(max(abs(computed - symbolic)) <= 1e-10 * max(1, abs(symbolic)))
+}
+
+set.seed(5291)
+impulses <- data.frame(
+    time=sort(stats::runif(100, 0, 30)),
+    location_signal=stats::rnorm(100),
+    scale_signal=stats::rnorm(100)
+)
+responses <- data.frame(
+    time=sort(stats::runif(140, 0.5, 30)),
+    response=stats::rnorm(140)
+)
+impulses$subject <- factor(ifelse(impulses$time < 15, 's1', 's2'))
+responses$subject <- factor(ifelse(responses$time < 15, 's1', 's2'))
+design <- prepare_cdrgam(
+    list(
+        location=response ~ s(subject, bs='re') +
+            irf(location_signal, window=c(0, 1.5), k_l=5) - irf(1),
+        scale=~ s(subject, bs='re') +
+            irf(scale_signal, window=c(0, 1.5), k_l=5) - irf(1)
+    ),
+    impulses, responses, series='subject', history='ragged', quiet=TRUE
+)
+assemblies <- lapply(design$parameters, function(parameter_design) {
+    cdrgam:::.cdrgam_distributional_sparse_setup(parameter_design, list())
+})
+family <- cdrgam_family('gaulss')
+solve_at <- function(log_sp) cdrgam:::.cdrgam_gaulss_sparse_fixed(
+    assemblies, exp(log_sp), cdrgam:::.cdrgam_gaulss_b(family),
+    tolerance=1e-10, relative_tolerance=1e-14, maxit=500L, algorithm='joint'
+)
+score_at <- function(log_sp) cdrgam:::.cdrgam_gaulss_sparse_score(
+    assemblies, solve_at(log_sp), exp(log_sp), family
+)
+log_sp <- log(unlist(lapply(
+    assemblies, cdrgam:::.cdrgam_sparse_initial_sp
+), use.names=FALSE))
+
+# The reference Hessian is symmetric and matches central differences of the
+# exact score at several smoothing parameters.
+step <- 1e-4
+for (point in list(log_sp, log_sp + c(-3, 2, -1, 1), log_sp + c(2, -3, 1, -1))) {
+    solution <- solve_at(point)
+    hessian <- cdrgam:::.cdrgam_gaulss_outer_hessian_reference(
+        assemblies, solution, exp(point), family
+    )
+    finite <- sapply(seq_along(point), function(i) {
+        plus <- minus <- point
+        plus[[i]] <- plus[[i]] + step
+        minus[[i]] <- minus[[i]] - step
+        (score_at(plus) - score_at(minus)) / (2 * step)
+    })
+    finite <- (finite + t(finite)) / 2
+    error <- max(abs(hessian - finite)) / max(1, max(abs(finite)))
+    cat(sprintf('outer Hessian relative error: %.3g\n', error))
+    stopifnot(
+        max(abs(hessian - t(hessian))) <= 1e-8 * max(1, max(abs(hessian))),
+        error < 1e-5
+    )
+}
+
+# At mgcv's REML optimum for the same gaulss model, the reference Hessian is
+# twice mgcv's outer Hessian, whose criterion is half of -2 LAML. The response
+# depends on both signals so that the smoothing parameters are interior and
+# the Hessian has location-by-scale entries.
+set.seed(9341)
+impulses <- data.frame(time=sort(stats::runif(180, 0, 45)),
+    location_signal=stats::rnorm(180), scale_signal=stats::rnorm(180))
+responses <- data.frame(time=sort(stats::runif(260, 0.5, 45)))
+convolve <- function(signal) vapply(responses$time, function(time) {
+    lag <- time - impulses$time
+    keep <- lag >= 0 & lag <= 1.5
+    sum(exp(-2 * lag[keep]) * signal[keep])
+}, numeric(1))
+responses$response <- 0.8 * convolve(impulses$location_signal) +
+    exp(0.5 * convolve(impulses$scale_signal)) * stats::rnorm(260)
+impulses$subject <- factor(ifelse(impulses$time < 22, 's1', 's2'))
+responses$subject <- factor(ifelse(responses$time < 22, 's1', 's2'))
+design <- prepare_cdrgam(
+    list(
+        location=response ~ s(subject, bs='re') +
+            irf(location_signal, window=c(0, 1.5), k_l=6) - irf(1),
+        scale=~ s(subject, bs='re') +
+            irf(scale_signal, window=c(0, 1.5), k_l=6) - irf(1)
+    ),
+    impulses, responses, series='subject', history='ragged',
+    rescale_predictors=FALSE, center_predictors=FALSE, quiet=TRUE
+)
+reference <- cdrgam.fit(design, family='gaulss', backend='mgcv', method='REML')
+assemblies <- lapply(design$parameters, function(parameter_design) {
+    cdrgam:::.cdrgam_distributional_sparse_setup(parameter_design, list())
+})
+sp <- unname(reference$sp)
+solution <- cdrgam:::.cdrgam_gaulss_sparse_fixed(
+    assemblies, sp, cdrgam:::.cdrgam_gaulss_b(family),
+    tolerance=1e-10, relative_tolerance=1e-14, maxit=500L, algorithm='joint'
+)
+hessian <- cdrgam:::.cdrgam_gaulss_outer_hessian_reference(
+    assemblies, solution, sp, family
+)
+mgcv_hessian <- 2 * reference$outer.info$hess
+error <- max(abs(hessian - mgcv_hessian)) / max(abs(mgcv_hessian))
+cat(sprintf('mgcv outer Hessian relative error: %.3g\n', error))
+stopifnot(
+    identical(reference$outer.info$conv, 'full convergence'),
+    max(abs(solution$coefficients - unname(stats::coef(reference)))) < 1e-7,
+    max(abs(mgcv_hessian[2:4, 2:4])) > 0.01,
+    error < 1e-6
+)
+cat('gaulss outer Hessian checks passed\n')

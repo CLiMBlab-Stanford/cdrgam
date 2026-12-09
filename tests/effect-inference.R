@@ -158,3 +158,22 @@ from_draws <- simultaneous_critical_value(
 stopifnot(all(from_draws > 1.96), all(from_draws < 3),
     failure(simultaneous_critical_value()),
     failure(simultaneous_critical_value(diag(2), draws=matrix(0, 2, 2))))
+
+# Adjusted p-values the simulated maxima cannot resolve fall back to the
+# Bonferroni bound instead of the unadjusted p-value; resolvable ones keep
+# the simulated value, and a rank-one correlation keeps the unadjusted one.
+adjusted_p <- cdrgam:::.cdr_adjusted_p
+set.seed(31)
+band <- cdrgam:::.cdr_max_modulus(covariance=diag(3), simulations=2000L)
+statistic <- c(6, 5, 0.5)
+p_value <- 2 * stats::pnorm(-abs(statistic))
+adjusted <- adjusted_p(p_value, statistic, rep(TRUE, 3L), band)
+stopifnot(
+    all(abs(adjusted[1:2] - 3 * p_value[1:2]) <= 1e-15),
+    abs(adjusted[3] - mean(band$maxima >= 0.5)) <= 1e-12,
+    adjusted[3] >= p_value[3], adjusted[3] <= min(1, 3 * p_value[3])
+)
+rank_one <- cdrgam:::.cdr_max_modulus(covariance=matrix(1, 3L, 3L),
+    simulations=2000L)
+stopifnot(identical(adjusted_p(p_value, statistic, rep(TRUE, 3L), rank_one),
+    p_value))

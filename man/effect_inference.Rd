@@ -108,7 +108,10 @@ call. They use the maximum over estimands of the standardized absolute
 deviation, from Gaussian draws with the estimand correlation for Wald and
 delta inference, or from the coefficient draws for simulation. The
 adjusted p-values are single-step max-modulus p-values, estimated from
-those draws and never below the unadjusted p-value.
+those draws and never below the unadjusted p-value. A value the draws
+cannot resolve, because fewer than 10 simulated maxima reach the
+statistic, is replaced by the Bonferroni bound, which is conservative.
+No adjusted p-value exceeds that bound.
 }
 \seealso{
 \code{\link[=estimate_effect]{estimate_effect()}}, \code{\link[=test_effect]{test_effect()}}, \code{\link[=simulate_effect]{simulate_effect()}}

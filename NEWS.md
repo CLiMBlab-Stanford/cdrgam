@@ -1,5 +1,12 @@
 # cdrgam (development version)
 
+- Adjusted p-values from `effect_inference()` no longer fall to the
+  unadjusted p-value when the statistic is beyond every simulated maximum.
+  The simulated tail area was zero there, so a single-step max-modulus
+  p-value below about `1 / draws` was reported as the unadjusted one. With
+  fewer than 10 simulated exceedances the Bonferroni bound is used, and no
+  adjusted p-value exceeds it.
+
 - The joint inner solver for sparse `gaulss` fits no longer stops trying
   Newton steps after three consecutive rejections. Rejections are common far
   from the optimum, so the old rule left cold or large-step solves on Fisher

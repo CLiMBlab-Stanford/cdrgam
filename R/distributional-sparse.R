@@ -6464,7 +6464,8 @@ summary.cdrgam_distributional_sparse <- function(
 #     product is stored. Blocks are spread over `workers` forked processes.
 .cdrgam_gaulss_outer_hessian <- function(
         assemblies, solution, sp, family, workers=1L, block_rows=128L,
-        row_chunk=2048L
+        row_chunk=2048L, trace_method=c('auto', 'dense', 'blocked'),
+        memory_bytes=NULL, blas_threads=workers
 ) {
     b <- .cdrgam_gaulss_b(family)
     dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
@@ -6508,95 +6509,131 @@ summary.cdrgam_distributional_sparse <- function(
     # Per row: g_c = sum_ab m_ab lev_ab f_abc and g_cd likewise, so that
     # tr(Z L(v)) = sum_i sum_c g_c dEta_c(v) and
     # tr(Z L2(u, v)) = sum_i sum_cd g_cd dEta_c(u) dEta_d(v).
-    first_weight <- list(location=numeric(observations),
-        scale=numeric(observations))
-    second_weight <- list(
-        ll=numeric(observations), ls=numeric(observations),
-        ss=numeric(observations)
-    )
-    changes <- list(
-        location=matrix(0, observations, count),
-        scale=matrix(0, observations, count)
-    )
-    for (start in seq.int(1L, observations, by=row_chunk)) {
-        rows <- start:min(observations, start + row_chunk - 1L)
+    chunk_terms <- function(rows) {
         X <- lapply(stats::setNames(parameters, parameters), function(a) {
             .cdrgam_sparse_design_chunk(assemblies[[a]], rows)
         })
+        changes <- lapply(X, function(design) NULL)
         for (a in parameters) {
-            changes[[a]][rows, ] <- as.matrix(X[[a]] %*% betas[ranges[[a]], ,
+            changes[[a]] <- as.matrix(X[[a]] %*% betas[ranges[[a]], ,
                 drop=FALSE])
         }
-        leverage <- lapply(pairs, function(pair) {
-            left <- as.matrix(X[[pair[[1L]]]] %*%
-                inverse[ranges[[pair[[1L]]]], ranges[[pair[[2L]]]]])
-            rowSums(left * as.matrix(X[[pair[[2L]]]]))
-        })
+        first <- list(location=0, scale=0)
+        second <- list(ll=0, ls=0, ss=0)
         for (index in seq_along(pairs)) {
             pair <- pairs[[index]]
-            scaled <- multiplicity[[index]] * leverage[[index]]
+            left <- as.matrix(X[[pair[[1L]]]] %*%
+                inverse[ranges[[pair[[1L]]]], ranges[[pair[[2L]]]]])
+            scaled <- multiplicity[[index]] *
+                rowSums(left * as.matrix(X[[pair[[2L]]]]))
             for (c in parameters) {
-                first_weight[[c]][rows] <- first_weight[[c]][rows] +
-                    scaled * derivative(rows, pair, c)
+                first[[c]] <- first[[c]] + scaled * derivative(rows, pair, c)
             }
-            second_weight$ll[rows] <- second_weight$ll[rows] +
+            second$ll <- second$ll +
                 scaled * derivative(rows, pair, 'location', 'location')
-            second_weight$ls[rows] <- second_weight$ls[rows] +
+            second$ls <- second$ls +
                 scaled * derivative(rows, pair, 'location', 'scale')
-            second_weight$ss[rows] <- second_weight$ss[rows] +
+            second$ss <- second$ss +
                 scaled * derivative(rows, pair, 'scale', 'scale')
         }
-    }
-    trace_vector <- numeric(p)
-    for (start in seq.int(1L, observations, by=row_chunk)) {
-        rows <- start:min(observations, start + row_chunk - 1L)
+        trace <- numeric(p)
         for (a in parameters) {
-            X <- .cdrgam_sparse_design_chunk(assemblies[[a]], rows)
-            trace_vector[ranges[[a]]] <- trace_vector[ranges[[a]]] +
-                as.numeric(Matrix::crossprod(X, first_weight[[a]][rows]))
+            trace[ranges[[a]]] <- as.numeric(Matrix::crossprod(X[[a]], first[[a]]))
         }
+        list(rows=rows, changes=changes, second=second, trace=trace)
     }
+    chunks <- split(seq_len(observations),
+        ceiling(seq_len(observations) / row_chunk))
+    chunk_workers <- max(1L, min(as.integer(workers), length(chunks)))
+    results <- if (chunk_workers > 1L && .Platform$OS.type != 'windows') {
+        parallel::mclapply(chunks, function(rows) {
+            .cdrgam_with_blas_threads(1L, chunk_terms(rows))
+        }, mc.cores=chunk_workers)
+    } else lapply(chunks, chunk_terms)
+    failed <- vapply(results, function(result) !is.list(result), logical(1))
+    if (any(failed)) {
+        stop('Outer Hessian row chunk failed: ',
+            paste(as.character(results[failed][[1L]]), collapse=' '))
+    }
+    second_weight <- lapply(c(ll='ll', ls='ls', ss='ss'), function(name) {
+        unlist(lapply(results, function(result) result$second[[name]]),
+            use.names=FALSE)
+    })
+    changes <- lapply(stats::setNames(parameters, parameters), function(a) {
+        do.call(rbind, lapply(results, function(result) result$changes[[a]]))
+    })
+    trace_vector <- Reduce(`+`, lapply(results, `[[`, 'trace'))
+    rm(results)
     adjoint <- as.numeric(inverse %*% trace_vector)
     likelihood <- .cdrgam_gaulss_sparse_hessian_directions(
         assemblies, solution, betas, b, workers=workers
     )
     first <- lapply(seq_len(count), function(k) {
-        methods::as(penalties[[k]] + likelihood[[k]], 'generalMatrix')
+        Matrix::forceSymmetric(penalties[[k]] + likelihood[[k]], uplo='U')
     })
     rm(likelihood)
     first_adjoint <- sapply(first, function(dH) as.numeric(dH %*% adjoint))
     penalty_adjoint <- sapply(penalties, function(D) as.numeric(D %*% adjoint))
-    # tr(Z dH_j Z dH_k), accumulated over row blocks.
-    blocks <- split(seq_len(p), ceiling(seq_len(p) / block_rows))
-    block_gram <- function(block) {
-        left <- lapply(first, function(dH) inverse[block, , drop=FALSE] %*% dH)
-        right <- lapply(first, function(dH) {
-            as.matrix(dH[block, , drop=FALSE] %*% inverse)
-        })
-        gram <- matrix(0, count, count)
-        for (j in seq_len(count)) for (k in seq_len(j)) {
-            gram[j, k] <- sum(as.matrix(left[[j]]) * right[[k]])
+    # tr(Z dH_j Z dH_k). The dense path forms every G_j = Z dH_j with BLAS
+    # and takes all traces as one product of the vectorized G_j and G_k';
+    # it needs 8 p^2 (2 K + 1) bytes. The blocked path accumulates
+    # sum((Z[R, ] dH_j) * (dH_k[R, ] Z)) over row blocks R in less memory.
+    trace_method <- match.arg(trace_method, c('auto', 'dense', 'blocked'))
+    dense_bytes <- 8 * p^2 * (2 * count + 1)
+    if (identical(trace_method, 'auto')) {
+        if (is.null(memory_bytes)) {
+            memory_bytes <- .cdrgam_memory_availability()$available_bytes
         }
-        gram
+        trace_method <- if (is.finite(memory_bytes) &&
+                dense_bytes <= 0.5 * memory_bytes) 'dense' else 'blocked'
     }
-    workers <- max(1L, min(as.integer(workers), length(blocks)))
-    groups <- split(seq_along(blocks), rep_len(seq_len(workers),
-        length(blocks)))
-    run_group <- function(group) {
-        Reduce(`+`, lapply(blocks[group], block_gram))
+    pair_traces <- if (identical(trace_method, 'dense')) {
+        .cdrgam_with_blas_threads(blas_threads, {
+            products <- matrix(0, p * p, count)
+            transposed <- matrix(0, p * p, count)
+            for (k in seq_len(count)) {
+                product <- inverse %*% as.matrix(first[[k]])
+                products[, k] <- product
+                transposed[, k] <- t(product)
+            }
+            rm(product)
+            traces <- crossprod(products, transposed)
+            (traces + t(traces)) / 2
+        })
+    } else {
+        first <- lapply(first, function(dH) methods::as(dH, 'generalMatrix'))
+        blocks <- split(seq_len(p), ceiling(seq_len(p) / block_rows))
+        block_gram <- function(block) {
+            left <- lapply(first, function(dH) {
+                as.matrix(inverse[block, , drop=FALSE] %*% dH)
+            })
+            right <- lapply(first, function(dH) {
+                as.matrix(dH[block, , drop=FALSE] %*% inverse)
+            })
+            crossprod(
+                sapply(left, as.numeric), sapply(right, as.numeric)
+            )
+        }
+        trace_workers <- max(1L, min(as.integer(workers), length(blocks)))
+        groups <- split(seq_along(blocks), rep_len(seq_len(trace_workers),
+            length(blocks)))
+        run_group <- function(group) {
+            Reduce(`+`, lapply(blocks[group], block_gram))
+        }
+        parts <- if (trace_workers > 1L && .Platform$OS.type != 'windows') {
+            parallel::mclapply(groups, run_group, mc.cores=trace_workers,
+                mc.preschedule=FALSE)
+        } else lapply(groups, run_group)
+        failed <- vapply(parts, function(part) !is.matrix(part), logical(1))
+        if (any(failed)) {
+            stop('Outer Hessian trace block failed: ',
+                paste(vapply(parts[failed], function(part) {
+                    paste(as.character(part), collapse=' ')
+                }, character(1)), collapse='; '))
+        }
+        traces <- Reduce(`+`, parts)
+        (traces + t(traces)) / 2
     }
-    parts <- if (workers > 1L && .Platform$OS.type != 'windows') {
-        parallel::mclapply(groups, run_group, mc.cores=workers,
-            mc.preschedule=FALSE)
-    } else lapply(groups, run_group)
-    failed <- vapply(parts, function(part) !is.matrix(part), logical(1))
-    if (any(failed)) {
-        stop('Outer Hessian trace block failed: ',
-            paste(vapply(parts[failed], function(part) {
-                paste(as.character(part), collapse=' ')
-            }, character(1)), collapse='; '))
-    }
-    pair_traces <- Reduce(`+`, parts)
     penalty_hessian <- matrix(0, count, count)
     offset <- 0L
     for (parameter in names(assemblies)) {
@@ -6608,8 +6645,11 @@ summary.cdrgam_distributional_sparse <- function(
             )$hessian
         offset <- offset + counts[[parameter]]
     }
+    # tr(Z D) from the nonzeros of D, without a sparse-by-dense product.
     penalty_traces <- vapply(penalties, function(D) {
-        sum(D * inverse)
+        D <- methods::as(D, 'CsparseMatrix')
+        columns <- rep.int(seq_len(ncol(D)), diff(D@p))
+        sum(D@x * inverse[cbind(D@i + 1L, columns)])
     }, numeric(1))
     penalty_quadratic <- colSums(penalty_beta * beta)
     cross_quadratic <- crossprod(betas, penalty_beta)

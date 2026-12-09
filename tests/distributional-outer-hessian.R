@@ -131,8 +131,11 @@ cat('gaulss outer Hessian checks passed\n')
 
 # The scalable Hessian, with row blocks and forked workers, matches the dense
 # reference.
-scalable <- cdrgam:::.cdrgam_gaulss_outer_hessian(
-    assemblies, solution, sp, family, workers=2L, block_rows=7L, row_chunk=50L
-)
-stopifnot(max(abs(scalable - hessian)) <= 1e-9 * max(1, max(abs(hessian))))
+for (method in c('dense', 'blocked')) {
+    scalable <- cdrgam:::.cdrgam_gaulss_outer_hessian(
+        assemblies, solution, sp, family, workers=2L, block_rows=7L,
+        row_chunk=50L, trace_method=method
+    )
+    stopifnot(max(abs(scalable - hessian)) <= 1e-9 * max(1, max(abs(hessian))))
+}
 cat('scalable gaulss outer Hessian checks passed\n')

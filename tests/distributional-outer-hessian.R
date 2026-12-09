@@ -128,3 +128,11 @@ stopifnot(
     error < 1e-6
 )
 cat('gaulss outer Hessian checks passed\n')
+
+# The scalable Hessian, with row blocks and forked workers, matches the dense
+# reference.
+scalable <- cdrgam:::.cdrgam_gaulss_outer_hessian(
+    assemblies, solution, sp, family, workers=2L, block_rows=7L, row_chunk=50L
+)
+stopifnot(max(abs(scalable - hessian)) <= 1e-9 * max(1, max(abs(hessian))))
+cat('scalable gaulss outer Hessian checks passed\n')

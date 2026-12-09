@@ -6449,3 +6449,187 @@ summary.cdrgam_distributional_sparse <- function(
     }
     output
 }
+
+# The exact Hessian of the -2 LAML criterion of a gaulss solution, as
+# `.cdrgam_gaulss_outer_hessian_reference()` defines it, without dense
+# designs. It forms the dense inverse Z = H^-1, which needs 8 p^2 bytes.
+#   - The third- and fourth-order terms tr(Z L(v)) and tr(Z L2(u, v)) are
+#     sums over rows of the likelihood derivatives times the row leverages
+#     x_a' Z_ab x_b, so each costs O(n) once the leverages are known.
+#   - tr(Z L(beta_jk)) needs no second coefficient derivatives:
+#     it is t' beta_jk = -(Z t)' (dH_j beta_k + D_k beta_j + delta_jk D_k beta)
+#     for the fixed vector t with t' v = tr(Z L(v)).
+#   - tr(Z dH_j Z dH_k) = sum((Z dH_j) * t(Z dH_k)) is accumulated over row
+#     blocks R as sum((Z[R, ] dH_j) * (dH_k[R, ] Z)), so no dense p x p
+#     product is stored. Blocks are spread over `workers` forked processes.
+.cdrgam_gaulss_outer_hessian <- function(
+        assemblies, solution, sp, family, workers=1L, block_rows=128L,
+        row_chunk=2048L
+) {
+    b <- .cdrgam_gaulss_b(family)
+    dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
+    p <- sum(dimensions)
+    ranges <- split(seq_len(p), rep(names(dimensions), dimensions))
+    parameters <- c('location', 'scale')
+    observations <- assemblies$location$observation_count
+    counts <- vapply(assemblies, function(assembly) {
+        length(assembly$penalty_components)
+    }, integer(1))
+    tasks <- unlist(lapply(names(assemblies), function(parameter) {
+        lapply(seq_len(counts[[parameter]]), function(index) {
+            list(parameter=parameter, index=index)
+        })
+    }), recursive=FALSE)
+    count <- length(tasks)
+    penalties <- lapply(seq_len(count), function(k) {
+        methods::as(.cdrgam_distributional_global_penalty(
+            assemblies, ranges, tasks[[k]]$parameter, tasks[[k]]$index,
+            sp[[k]]
+        ), 'generalMatrix')
+    })
+    beta <- solution$coefficients
+    inverse <- as.matrix(Matrix::solve(solution$factor, Matrix::Diagonal(p)))
+    inverse <- (inverse + t(inverse)) / 2
+    penalty_beta <- sapply(penalties, function(D) as.numeric(D %*% beta))
+    betas <- -inverse %*% penalty_beta
+    residual <- solution$residuals
+    q <- exp(solution$linear_predictors[, 'scale'])
+    weights <- solution$prior_weights
+    derivative <- function(rows, ...) {
+        labels <- c(...)
+        .cdrgam_gaulss_row_derivative(
+            sum(labels == 'location'), sum(labels == 'scale'),
+            residual[rows], q[rows], b, weights[rows]
+        )
+    }
+    pairs <- list(c('location', 'location'), c('location', 'scale'),
+        c('scale', 'scale'))
+    multiplicity <- c(1, 2, 1)
+    # Per row: g_c = sum_ab m_ab lev_ab f_abc and g_cd likewise, so that
+    # tr(Z L(v)) = sum_i sum_c g_c dEta_c(v) and
+    # tr(Z L2(u, v)) = sum_i sum_cd g_cd dEta_c(u) dEta_d(v).
+    first_weight <- list(location=numeric(observations),
+        scale=numeric(observations))
+    second_weight <- list(
+        ll=numeric(observations), ls=numeric(observations),
+        ss=numeric(observations)
+    )
+    changes <- list(
+        location=matrix(0, observations, count),
+        scale=matrix(0, observations, count)
+    )
+    for (start in seq.int(1L, observations, by=row_chunk)) {
+        rows <- start:min(observations, start + row_chunk - 1L)
+        X <- lapply(stats::setNames(parameters, parameters), function(a) {
+            .cdrgam_sparse_design_chunk(assemblies[[a]], rows)
+        })
+        for (a in parameters) {
+            changes[[a]][rows, ] <- as.matrix(X[[a]] %*% betas[ranges[[a]], ,
+                drop=FALSE])
+        }
+        leverage <- lapply(pairs, function(pair) {
+            left <- as.matrix(X[[pair[[1L]]]] %*%
+                inverse[ranges[[pair[[1L]]]], ranges[[pair[[2L]]]]])
+            rowSums(left * as.matrix(X[[pair[[2L]]]]))
+        })
+        for (index in seq_along(pairs)) {
+            pair <- pairs[[index]]
+            scaled <- multiplicity[[index]] * leverage[[index]]
+            for (c in parameters) {
+                first_weight[[c]][rows] <- first_weight[[c]][rows] +
+                    scaled * derivative(rows, pair, c)
+            }
+            second_weight$ll[rows] <- second_weight$ll[rows] +
+                scaled * derivative(rows, pair, 'location', 'location')
+            second_weight$ls[rows] <- second_weight$ls[rows] +
+                scaled * derivative(rows, pair, 'location', 'scale')
+            second_weight$ss[rows] <- second_weight$ss[rows] +
+                scaled * derivative(rows, pair, 'scale', 'scale')
+        }
+    }
+    trace_vector <- numeric(p)
+    for (start in seq.int(1L, observations, by=row_chunk)) {
+        rows <- start:min(observations, start + row_chunk - 1L)
+        for (a in parameters) {
+            X <- .cdrgam_sparse_design_chunk(assemblies[[a]], rows)
+            trace_vector[ranges[[a]]] <- trace_vector[ranges[[a]]] +
+                as.numeric(Matrix::crossprod(X, first_weight[[a]][rows]))
+        }
+    }
+    adjoint <- as.numeric(inverse %*% trace_vector)
+    likelihood <- .cdrgam_gaulss_sparse_hessian_directions(
+        assemblies, solution, betas, b, workers=workers
+    )
+    first <- lapply(seq_len(count), function(k) {
+        methods::as(penalties[[k]] + likelihood[[k]], 'generalMatrix')
+    })
+    rm(likelihood)
+    first_adjoint <- sapply(first, function(dH) as.numeric(dH %*% adjoint))
+    penalty_adjoint <- sapply(penalties, function(D) as.numeric(D %*% adjoint))
+    # tr(Z dH_j Z dH_k), accumulated over row blocks.
+    blocks <- split(seq_len(p), ceiling(seq_len(p) / block_rows))
+    block_gram <- function(block) {
+        left <- lapply(first, function(dH) inverse[block, , drop=FALSE] %*% dH)
+        right <- lapply(first, function(dH) {
+            as.matrix(dH[block, , drop=FALSE] %*% inverse)
+        })
+        gram <- matrix(0, count, count)
+        for (j in seq_len(count)) for (k in seq_len(j)) {
+            gram[j, k] <- sum(as.matrix(left[[j]]) * right[[k]])
+        }
+        gram
+    }
+    workers <- max(1L, min(as.integer(workers), length(blocks)))
+    groups <- split(seq_along(blocks), rep_len(seq_len(workers),
+        length(blocks)))
+    run_group <- function(group) {
+        Reduce(`+`, lapply(blocks[group], block_gram))
+    }
+    parts <- if (workers > 1L && .Platform$OS.type != 'windows') {
+        parallel::mclapply(groups, run_group, mc.cores=workers,
+            mc.preschedule=FALSE)
+    } else lapply(groups, run_group)
+    failed <- vapply(parts, function(part) !is.matrix(part), logical(1))
+    if (any(failed)) {
+        stop('Outer Hessian trace block failed: ',
+            paste(vapply(parts[failed], function(part) {
+                paste(as.character(part), collapse=' ')
+            }, character(1)), collapse='; '))
+    }
+    pair_traces <- Reduce(`+`, parts)
+    penalty_hessian <- matrix(0, count, count)
+    offset <- 0L
+    for (parameter in names(assemblies)) {
+        indices <- offset + seq_len(counts[[parameter]])
+        penalty_hessian[indices, indices] <-
+            .sparse_penalty_logdet_derivatives(
+                assemblies[[parameter]]$blocks, sp[indices],
+                counts[[parameter]]
+            )$hessian
+        offset <- offset + counts[[parameter]]
+    }
+    penalty_traces <- vapply(penalties, function(D) {
+        sum(D * inverse)
+    }, numeric(1))
+    penalty_quadratic <- colSums(penalty_beta * beta)
+    cross_quadratic <- crossprod(betas, penalty_beta)
+    output <- matrix(0, count, count)
+    for (j in seq_len(count)) for (k in seq_len(j)) {
+        diagonal <- j == k
+        coupled <- -(sum(first_adjoint[, j] * betas[, k]) +
+            sum(penalty_adjoint[, k] * betas[, j]) +
+            (if (diagonal) sum(penalty_adjoint[, k] * beta) else 0))
+        second_order <- sum(
+            second_weight$ll * changes$location[, j] * changes$location[, k] +
+                second_weight$ls * (changes$location[, j] * changes$scale[, k] +
+                    changes$scale[, j] * changes$location[, k]) +
+                second_weight$ss * changes$scale[, j] * changes$scale[, k]
+        )
+        value <- (if (diagonal) penalty_quadratic[[k]] + penalty_traces[[k]]
+                else 0) +
+            2 * cross_quadratic[j, k] + coupled + second_order -
+            pair_traces[j, k] - penalty_hessian[j, k]
+        output[j, k] <- output[k, j] <- value
+    }
+    output
+}

@@ -116,15 +116,15 @@ stopifnot(
 # four attempts are forced to fail; later attempts must still be made and
 # accepted, and the solve must reach the same optimum.
 namespace <- asNamespace('cdrgam')
-original <- get('.cdrgam_gaulss_newton_step', envir=namespace)
+original <- get('.cdrgam_gaulss_newton_attempt', envir=namespace)
 attempts <- 0L
-utils::assignInNamespace('.cdrgam_gaulss_newton_step', function(...) {
+utils::assignInNamespace('.cdrgam_gaulss_newton_attempt', function(...) {
     attempts <<- attempts + 1L
-    if (attempts <= 4L) return(NULL)
+    if (attempts <= 4L) return(list(step=NULL, reason='forced'))
     original(...)
 }, 'cdrgam')
 backoff <- tryCatch(fit('joint'), finally=utils::assignInNamespace(
-    '.cdrgam_gaulss_newton_step', original, 'cdrgam'
+    '.cdrgam_gaulss_newton_attempt', original, 'cdrgam'
 ))
 cat(sprintf('backoff: iterations=%d newton=%d attempts=%d\n',
     backoff$iterations, backoff$newton_steps, attempts))
@@ -150,8 +150,13 @@ observed <- list(information=list(
     cross=Matrix::Matrix(0.4, 2L, 2L, sparse=TRUE)
 ))
 stopifnot(is.null(newton(observed, penalties, gradients, dimensions)))
-blend <- blended_step(observed, expected, penalties, gradients, dimensions)
-weight <- blend$weight
+attempt <- cdrgam:::.cdrgam_gaulss_newton_attempt(
+    observed, penalties, gradients, dimensions
+)
+stopifnot(identical(attempt$reason, 'not positive definite'))
+blended <- blended_step(observed, expected, penalties, gradients, dimensions)
+blend <- blended$step
+weight <- blended$weight
 blended_hessian <- rbind(
     cbind(diag(2), matrix(0.4 * weight, 2, 2)),
     cbind(matrix(0.4 * weight, 2, 2), diag(c(1 - 1.5 * weight, 1)))
@@ -165,11 +170,21 @@ stopifnot(
 # A weight of 0.5 fails here, and 0.25 succeeds.
 steep <- observed
 steep$information$scale <- Matrix::Matrix(diag(c(-2, 1)), sparse=TRUE)
-stopifnot(identical(
-    blended_step(steep, expected, penalties, gradients, dimensions)$weight,
-    0.25
-))
+steep_blend <- blended_step(steep, expected, penalties, gradients, dimensions)
+stopifnot(
+    identical(steep_blend$weight, 0.25),
+    identical(steep_blend$reasons, c('0.5'='not positive definite'))
+)
 hopeless <- steep
 hopeless$information$scale <- Matrix::Matrix(diag(c(-20, 1)), sparse=TRUE)
-stopifnot(is.null(blended_step(hopeless, expected, penalties, gradients,
-    dimensions)))
+hopeless_blend <- blended_step(hopeless, expected, penalties, gradients,
+    dimensions)
+stopifnot(
+    is.null(hopeless_blend$step),
+    identical(names(hopeless_blend$reasons), c('0.5', '0.25'))
+)
+# An accepted step has no refusal reason.
+accepted <- cdrgam:::.cdrgam_gaulss_newton_attempt(
+    definite, penalties, gradients, dimensions
+)
+stopifnot(is.na(accepted$reason), !is.null(accepted$step))

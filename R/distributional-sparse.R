@@ -1618,8 +1618,21 @@
 .cdrgam_gaulss_newton_step <- function(
         moments, penalties, gradients, dimensions, previous=NULL
 ) {
+    attempt <- .cdrgam_gaulss_newton_attempt(
+        moments, penalties, gradients, dimensions, previous
+    )
+    attempt$step
+}
+
+# Returns `step`, the Newton step or NULL, and `reason`, why the step was
+# refused: `no cross block`, `not positive definite` (the Cholesky
+# factorization failed), `non-finite step`, or `not a descent direction`.
+.cdrgam_gaulss_newton_attempt <- function(
+        moments, penalties, gradients, dimensions, previous=NULL
+) {
+    refuse <- function(reason) list(step=NULL, reason=reason)
     information <- moments$information
-    if (is.null(information$cross)) return(NULL)
+    if (is.null(information$cross)) return(refuse('no cross block'))
     hessian <- Matrix::forceSymmetric(rbind(
         cbind(information$location + penalties$location, information$cross),
         cbind(Matrix::t(information$cross), information$scale + penalties$scale)
@@ -1642,15 +1655,16 @@
     step <- if (!is.null(factor)) solve(factor)
     if (is.null(factor) || !solved(step)) {
         factor <- attempt(Matrix::Cholesky(hessian, perm=TRUE, LDL=FALSE))
-        if (is.null(factor)) return(NULL)
+        if (is.null(factor)) return(refuse('not positive definite'))
         step <- solve(factor)
     }
-    if (!all(is.finite(step)) || sum(gradient * step) >= 0) return(NULL)
+    if (!all(is.finite(step))) return(refuse('non-finite step'))
+    if (sum(gradient * step) >= 0) return(refuse('not a descent direction'))
     location <- seq_len(dimensions[['location']])
-    list(
+    list(step=list(
         steps=list(location=step[location], scale=step[-location]),
         factor=factor
-    )
+    ), reason=NA_character_)
 }
 
 # A modified Newton step for when the observed penalized Hessian cannot be
@@ -1660,12 +1674,17 @@
 # E + weight * (O - E) and the cross block weight * C, for the largest weight
 # in `weights` that gives a descent step. `observed` holds observed moments
 # and `expected` the expected moments at the same coefficients. The location
-# block is the same in both.
+# block is the same in both. It returns `step`, the step or NULL when no
+# weight works; `weight`, the weight used; and `reasons`, named by weight,
+# why each larger weight was refused.
 .cdrgam_gaulss_blended_newton_step <- function(
         observed, expected, penalties, gradients, dimensions, previous=NULL,
         weights=c(0.5, 0.25)
 ) {
-    if (is.null(observed$information$cross)) return(NULL)
+    reasons <- character()
+    if (is.null(observed$information$cross)) {
+        return(list(step=NULL, weight=NA_real_, reasons=reasons))
+    }
     difference <- observed$information$scale - expected$information$scale
     for (weight in weights) {
         blended <- list(information=list(
@@ -1673,12 +1692,15 @@
             scale=expected$information$scale + weight * difference,
             cross=weight * observed$information$cross
         ))
-        step <- .cdrgam_gaulss_newton_step(
+        attempt <- .cdrgam_gaulss_newton_attempt(
             blended, penalties, gradients, dimensions, previous
         )
-        if (!is.null(step)) return(c(step, list(weight=weight)))
+        if (!is.null(attempt$step)) {
+            return(list(step=attempt$step, weight=weight, reasons=reasons))
+        }
+        reasons[[format(weight)]] <- attempt$reason
     }
-    NULL
+    list(step=NULL, weight=NA_real_, reasons=reasons)
 }
 
 # Chooses the inner algorithm. `auto` uses `joint`, which factors the full
@@ -2535,9 +2557,10 @@
             }
             next
         }
-        newton <- if (newton_step) .cdrgam_gaulss_newton_step(
+        newton_attempt <- if (newton_step) .cdrgam_gaulss_newton_attempt(
             moments, penalties, gradients, dimensions, newton_factor
         )
+        newton <- newton_attempt$step
         if (newton_step && is.null(newton)) {
             observed <- moments
             # The Fisher step needs the expected scale information.
@@ -2546,10 +2569,11 @@
                 workers=resolved_moment_workers,
                 blas_threads=max(1L, cores %/% resolved_moment_workers)
             )
-            newton <- .cdrgam_gaulss_blended_newton_step(
+            blended <- .cdrgam_gaulss_blended_newton_step(
                 observed, moments, penalties, gradients, dimensions,
                 newton_factor
             )
+            newton <- blended$step
             if (is.null(newton)) {
                 newton_failures <- newton_failures + 1L
                 if (newton_failures >= 3L) {
@@ -2562,7 +2586,12 @@
                 iteration=global_iteration,
                 failures=newton_failures,
                 retry_delay=newton_retry_delay,
-                blended_weight=if (is.null(newton)) 'none' else newton$weight
+                reason=newton_attempt$reason,
+                blended_weight=if (is.null(newton)) 'none' else blended$weight,
+                blended_reasons=if (length(blended$reasons)) paste(
+                    paste0(names(blended$reasons), ': ', blended$reasons),
+                    collapse='; '
+                ) else 'none'
             )
             rm(observed)
         }

@@ -7,6 +7,9 @@
   information, with weight 0.5, then 0.25. Large smoothing-parameter steps
   in a full-size fit made the observed Hessian indefinite for whole inner
   solves, which then ran 200 or more Fisher iterations.
+  A rejected Newton step's log line records why the observed step and
+  each blended step were refused: not positive definite, a non-finite
+  step, or not a descent direction.
 
 - Adjusted p-values from `effect_inference()` no longer fall to the
   unadjusted p-value when the statistic is beyond every simulated maximum.

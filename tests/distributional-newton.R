@@ -135,3 +135,41 @@ stopifnot(
     abs(backoff$objective - joint$objective) <=
         1e-6 * max(1, abs(joint$objective))
 )
+
+# When the observed Hessian is indefinite, the blended step moves its scale
+# and cross curvature toward the expected information and uses the largest
+# weight that factors and descends. It is NULL when no weight works.
+blended_step <- cdrgam:::.cdrgam_gaulss_blended_newton_step
+expected <- list(information=list(
+    location=Matrix::Matrix(diag(2), sparse=TRUE),
+    scale=Matrix::Matrix(diag(2), sparse=TRUE)
+))
+observed <- list(information=list(
+    location=expected$information$location,
+    scale=Matrix::Matrix(diag(c(-0.5, 1)), sparse=TRUE),
+    cross=Matrix::Matrix(0.4, 2L, 2L, sparse=TRUE)
+))
+stopifnot(is.null(newton(observed, penalties, gradients, dimensions)))
+blend <- blended_step(observed, expected, penalties, gradients, dimensions)
+weight <- blend$weight
+blended_hessian <- rbind(
+    cbind(diag(2), matrix(0.4 * weight, 2, 2)),
+    cbind(matrix(0.4 * weight, 2, 2), diag(c(1 - 1.5 * weight, 1)))
+)
+stopifnot(
+    weight == 0.5,
+    close(unlist(blend$steps), -solve(blended_hessian, unlist(gradients)),
+        1e-10),
+    sum(unlist(gradients) * unlist(blend$steps)) < 0
+)
+# A weight of 0.5 fails here, and 0.25 succeeds.
+steep <- observed
+steep$information$scale <- Matrix::Matrix(diag(c(-2, 1)), sparse=TRUE)
+stopifnot(identical(
+    blended_step(steep, expected, penalties, gradients, dimensions)$weight,
+    0.25
+))
+hopeless <- steep
+hopeless$information$scale <- Matrix::Matrix(diag(c(-20, 1)), sparse=TRUE)
+stopifnot(is.null(blended_step(hopeless, expected, penalties, gradients,
+    dimensions)))

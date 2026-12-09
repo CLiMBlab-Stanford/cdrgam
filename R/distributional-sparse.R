@@ -1653,6 +1653,34 @@
     )
 }
 
+# A modified Newton step for when the observed penalized Hessian cannot be
+# factored or gives no descent direction. The observed scale and
+# location-by-scale curvature is blended toward the expected information,
+# whose penalized Hessian is positive definite: the scale block becomes
+# E + weight * (O - E) and the cross block weight * C, for the largest weight
+# in `weights` that gives a descent step. `observed` holds observed moments
+# and `expected` the expected moments at the same coefficients. The location
+# block is the same in both.
+.cdrgam_gaulss_blended_newton_step <- function(
+        observed, expected, penalties, gradients, dimensions, previous=NULL,
+        weights=c(0.5, 0.25)
+) {
+    if (is.null(observed$information$cross)) return(NULL)
+    difference <- observed$information$scale - expected$information$scale
+    for (weight in weights) {
+        blended <- list(information=list(
+            location=expected$information$location,
+            scale=expected$information$scale + weight * difference,
+            cross=weight * observed$information$cross
+        ))
+        step <- .cdrgam_gaulss_newton_step(
+            blended, penalties, gradients, dimensions, previous
+        )
+        if (!is.null(step)) return(c(step, list(weight=weight)))
+    }
+    NULL
+}
+
 # Chooses the inner algorithm. `auto` uses `joint`, which factors the full
 # penalized Hessian, unless its estimated factor needs more than a quarter of
 # `available_bytes`; then it uses the matrix-free `mixed` algorithm. Without
@@ -2098,9 +2126,10 @@
     # The joint algorithm takes direct Newton steps on the observed penalized
     # Hessian, including the location-by-scale block, after two Fisher steps.
     # A Hessian that cannot be factored, or a step that does not descend,
-    # falls back to the Fisher step. After three consecutive fallbacks,
-    # Newton steps pause for 2, 4, 8, then at most 16 Fisher iterations
-    # before the next attempt, because Newton steps often fail far from the
+    # is retried with the observed scale and cross curvature blended toward
+    # the expected information, and otherwise falls back to the Fisher step.
+    # After three consecutive fallbacks, Newton steps pause for 2, 4, 8, then
+    # at most 16 Fisher iterations before the next attempt, because Newton steps often fail far from the
     # optimum and succeed once Fisher steps have moved closer.
     newton_failures <- 0L
     newton_retry_delay <- 0L
@@ -2510,23 +2539,32 @@
             moments, penalties, gradients, dimensions, newton_factor
         )
         if (newton_step && is.null(newton)) {
-            newton_failures <- newton_failures + 1L
-            if (newton_failures >= 3L) {
-                newton_retry_delay <- as.integer(min(16L,
-                    2L^min(4L, newton_failures - 2L)))
-            }
-            notify(
-                'Newton step rejected',
-                iteration=global_iteration,
-                failures=newton_failures,
-                retry_delay=newton_retry_delay
-            )
+            observed <- moments
             # The Fisher step needs the expected scale information.
             moments <- .cdrgam_gaulss_sparse_moments(
                 assemblies, coefficients, sigma, q, residual, weights,
                 workers=resolved_moment_workers,
                 blas_threads=max(1L, cores %/% resolved_moment_workers)
             )
+            newton <- .cdrgam_gaulss_blended_newton_step(
+                observed, moments, penalties, gradients, dimensions,
+                newton_factor
+            )
+            if (is.null(newton)) {
+                newton_failures <- newton_failures + 1L
+                if (newton_failures >= 3L) {
+                    newton_retry_delay <- as.integer(min(16L,
+                        2L^min(4L, newton_failures - 2L)))
+                }
+            }
+            notify(
+                'Newton step rejected',
+                iteration=global_iteration,
+                failures=newton_failures,
+                retry_delay=newton_retry_delay,
+                blended_weight=if (is.null(newton)) 'none' else newton$weight
+            )
+            rm(observed)
         }
         if (!is.null(newton)) {
             newton_factor <- newton$factor

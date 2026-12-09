@@ -1,5 +1,13 @@
 # cdrgam (development version)
 
+- When the observed penalized Hessian of a sparse `gaulss` fit cannot be
+  factored or gives no descent direction, the joint inner solver tries a
+  modified Newton step before falling back to Fisher scoring. The observed
+  scale and location-by-scale curvature is blended toward the expected
+  information, with weight 0.5, then 0.25. Large smoothing-parameter steps
+  in a full-size fit made the observed Hessian indefinite for whole inner
+  solves, which then ran 200 or more Fisher iterations.
+
 - Adjusted p-values from `effect_inference()` no longer fall to the
   unadjusted p-value when the statistic is beyond every simulated maximum.
   The simulated tail area was zero there, so a single-step max-modulus

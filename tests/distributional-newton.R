@@ -110,3 +110,28 @@ stopifnot(
     factor_bytes >= 12 * dimension,
     factor_bytes <= 12 * dimension * (dimension + 1) / 2
 )
+
+# Three consecutive Newton rejections pause Newton steps for a few Fisher
+# iterations instead of disabling them for the rest of the solve. The first
+# four attempts are forced to fail; later attempts must still be made and
+# accepted, and the solve must reach the same optimum.
+namespace <- asNamespace('cdrgam')
+original <- get('.cdrgam_gaulss_newton_step', envir=namespace)
+attempts <- 0L
+utils::assignInNamespace('.cdrgam_gaulss_newton_step', function(...) {
+    attempts <<- attempts + 1L
+    if (attempts <= 4L) return(NULL)
+    original(...)
+}, 'cdrgam')
+backoff <- tryCatch(fit('joint'), finally=utils::assignInNamespace(
+    '.cdrgam_gaulss_newton_step', original, 'cdrgam'
+))
+cat(sprintf('backoff: iterations=%d newton=%d attempts=%d\n',
+    backoff$iterations, backoff$newton_steps, attempts))
+stopifnot(
+    isTRUE(backoff$converged),
+    attempts > 4L,
+    backoff$newton_steps > 0L,
+    abs(backoff$objective - joint$objective) <=
+        1e-6 * max(1, abs(joint$objective))
+)

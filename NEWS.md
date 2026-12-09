@@ -1,5 +1,12 @@
 # cdrgam (development version)
 
+- The joint inner solver for sparse `gaulss` fits no longer stops trying
+  Newton steps after three consecutive rejections. Rejections are common far
+  from the optimum, so the old rule left cold or large-step solves on Fisher
+  scoring alone; the cold start of a full-size fit ran 600 iterations
+  without converging. Newton steps now pause for 2, 4,
+  8, then at most 16 Fisher iterations before the next attempt.
+
 - Checkpoints of sparse `gaulss` fits resume on another node. Their model
   signature nests numeric summaries inside per-parameter lists, which were
   compared exactly, so rounding differences from another CPU or BLAS

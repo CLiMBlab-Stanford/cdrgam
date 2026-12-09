@@ -2098,9 +2098,12 @@
     # The joint algorithm takes direct Newton steps on the observed penalized
     # Hessian, including the location-by-scale block, after two Fisher steps.
     # A Hessian that cannot be factored, or a step that does not descend,
-    # falls back to the Fisher step; three consecutive fallbacks disable
-    # Newton steps for the rest of the solve.
+    # falls back to the Fisher step. After three consecutive fallbacks,
+    # Newton steps pause for 2, 4, 8, then at most 16 Fisher iterations
+    # before the next attempt, because Newton steps often fail far from the
+    # optimum and succeed once Fisher steps have moved closer.
     newton_failures <- 0L
+    newton_retry_delay <- 0L
     newton_steps <- 0L
     newton_factor <- NULL
     for (iteration in seq_len(maxit)) {
@@ -2127,7 +2130,10 @@
             global_iteration > 2L && !coupled_disabled
         coupled_step <- coupled_eligible && coupled_retry_delay <= 0L
         newton_step <- identical(algorithm, 'joint') &&
-            global_iteration > 2L && newton_failures < 3L
+            global_iteration > 2L && newton_retry_delay <= 0L
+        if (!newton_step && newton_retry_delay > 0L) {
+            newton_retry_delay <- newton_retry_delay - 1L
+        }
         if (coupled_eligible && !coupled_step) {
             notify(
                 'coupled update skipped',
@@ -2505,10 +2511,15 @@
         )
         if (newton_step && is.null(newton)) {
             newton_failures <- newton_failures + 1L
+            if (newton_failures >= 3L) {
+                newton_retry_delay <- as.integer(min(16L,
+                    2L^min(4L, newton_failures - 2L)))
+            }
             notify(
                 'Newton step rejected',
                 iteration=global_iteration,
-                failures=newton_failures
+                failures=newton_failures,
+                retry_delay=newton_retry_delay
             )
             # The Fisher step needs the expected scale information.
             moments <- .cdrgam_gaulss_sparse_moments(

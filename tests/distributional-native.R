@@ -66,6 +66,12 @@ stopifnot(
         c('location:location_signal', 'scale:scale_signal')
     )
 )
+# The effect catalog of a distributional fit names each term's predictor.
+catalog <- effect_catalog(fit)
+stopifnot(identical(
+    lapply(catalog$predictors, as.character),
+    list('location_signal', 'scale_signal')
+))
 
 block <- cdrgam.fit(
     design,
@@ -215,6 +221,18 @@ stopifnot(
     max(abs(block_with_se$se.fit - with_se$se.fit)) < 1e-3,
     max(abs(sparse_with_se$fit - block_with_se$fit)) < 1e-3,
     max(abs(sparse_with_se$se.fit - block_with_se$se.fit)) < 1e-3
+)
+# Blocked standard errors match a single block, and the components derive the
+# response scale from the link scale without changing the result.
+sparse_blocked <- predict(
+    sparse, newdata=stream_data, type='response', se.fit=TRUE, se_chunk_size=7L
+)
+sparse_components <- predict_components(sparse, stream_data)
+stopifnot(
+    max(abs(sparse_blocked$se.fit - sparse_with_se$se.fit)) < 1e-12,
+    max(abs(sparse_components$response_parameters - sparse_with_se$fit)) < 1e-12,
+    max(abs(sparse_components$response_parameter_se - sparse_with_se$se.fit)) <
+        1e-12
 )
 
 exported_specification <- as_mgcv_spec(

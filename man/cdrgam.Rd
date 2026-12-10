@@ -26,6 +26,7 @@ cdrgam(
   impulses,
   responses,
   window = NULL,
+  max_events = NULL,
   knots_l = NULL,
   k_l = NULL,
   k_t = NULL,
@@ -228,7 +229,12 @@ the criterion, which fills the curvature fields of \code{\link[=fit_diagnostics]
 \code{"auto"} (the default) computes it when its dense inverse and trace
 blocks fit in half of the available memory, \code{"always"} computes it
 regardless, and \code{"never"} skips it. At 24,542 coefficients and 54
-smoothing parameters it takes several hours;
+smoothing parameters it takes several hours on the CPU. When its traces
+do not fit in memory as dense matrices, the Hessian uses a CUDA GPU if
+the suggested torch package sees one, unless
+\code{options(cdrgam.device="cpu")} is set; \code{"cuda"} requires the GPU and
+\code{"auto"} is the default. One Newton step with this Hessian follows,
+kept only when it lowers the criterion;
 \code{"auto"} compares predicted exact-score time and memory with the cost of
 finite differences after the first objective factorization;
 \code{gradient_workers} optionally overrides the automatically selected number
@@ -379,7 +385,11 @@ scale formula may be one-sided.}
 \item{window}{Default inclusive lag window inherited by every \code{\link[=irf]{irf()}} term
 that does not define its own \code{window}. \code{NULL} retains the term-level
 default \code{c(0, Inf)}. Every impulse in the applicable series and window is
-included in the response-level design.}
+included in the response-level design unless \code{max_events} caps it.}
+
+\item{max_events}{Optional model-level default for the \code{\link[=irf]{irf()}} history cap:
+the most recent impulses linked to each response. Term-level
+\code{max_events} takes precedence.}
 
 \item{knots_l}{Optional model-level default for \code{\link[=irf]{irf()}} lag-basis
 construction points. Term-level \code{knots_l}, including \code{NULL}, takes

@@ -71,7 +71,8 @@
             stream$series,
             stream$impulse_time,
             stream$response_time,
-            specification$window
+            specification$window,
+            specification$max_events
         )
         scaling <- object$cdrgam$scaling
         if (is.null(scaling)) scaling <- object$cdrgam$preparation$scaling

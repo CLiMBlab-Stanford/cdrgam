@@ -35,11 +35,24 @@ predict_components <- function(object, newdata) {
             link_prediction_se=link_se
         ))
     }
-    response_prediction <- stats::predict(
-        object, newdata=newdata, type='response', se.fit=TRUE
-    )
-    response_value <- response_prediction$fit
-    response_se <- response_prediction$se.fit
+    if (inherits(object, 'cdrgam_distributional_sparse')) {
+        # The response scale transforms the link scale, so its standard
+        # errors follow by the delta method without a second solve.
+        response_value <- link_value
+        response_se <- link_se
+        for (index in seq_len(ncol(link_value))) {
+            linfo <- object$family$linfo[[index]]
+            response_value[, index] <- linfo$linkinv(link_value[, index])
+            response_se[, index] <- link_se[, index] *
+                abs(linfo$mu.eta(link_value[, index]))
+        }
+    } else {
+        response_prediction <- stats::predict(
+            object, newdata=newdata, type='response', se.fit=TRUE
+        )
+        response_value <- response_prediction$fit
+        response_se <- response_prediction$se.fit
+    }
     parameter_names <- object$cdrgam$parameter_names
     colnames(link_value) <- parameter_names
     colnames(link_se) <- parameter_names

@@ -15,7 +15,11 @@
 #'   interior Hessian lies along a single smoothing parameter (listed in
 #'   `hessian_negative_directions`), or, when the analytic Hessian was
 #'   computed, a Newton step would still lower the -2 REML criterion by more
-#'   than 0.1 (`predicted_decrease`). Negative curvature that mixes several
+#'   than 0.1, or than the optimizer's relative tolerance times the
+#'   criterion when the fit records a larger one (`predicted_decrease`).
+#'   A sparse location-scale fit takes one Newton step with that Hessian
+#'   before reporting, keeps it only when the criterion decreases, and
+#'   records the result in `outer_curvature$newton_polish`. Negative curvature that mixes several
 #'   smoothing parameters is reported as `indefinite_outer_hessian`. Such a
 #'   fit also reports `newton_step_max`, the largest coordinate of that Newton
 #'   step on the log smoothing-parameter scale, and
@@ -147,6 +151,18 @@ fit_diagnostics <- function(object) {
     list(code=code, message=message)
 }
 
+.cdrgam_stopped_short_threshold <- function(object) {
+    rtol <- if (is.list(object$sparse)) {
+        object$sparse$control$optimizer_relative_tolerance
+    }
+    value <- if (is.list(object$optimizer)) object$optimizer$value
+    if (!is.numeric(rtol) || length(rtol) != 1L || !is.finite(rtol) ||
+            !is.numeric(value) || length(value) != 1L || !is.finite(value)) {
+        return(0.1)
+    }
+    max(0.1, rtol * abs(value))
+}
+
 .cdrgam_finalize_fit_diagnostics <- function(object, diagnostics) {
     reasons <- list()
     add_reason <- function(code, message) {
@@ -162,7 +178,9 @@ fit_diagnostics <- function(object) {
         )
     }
     # A Newton step that would still lower the -2 REML criterion by more than
-    # 0.1 (0.05 log-likelihood units) means the reported optimum is not one.
+    # the threshold means the reported optimum is not one. The threshold is
+    # 0.1 (0.05 log-likelihood units), or the optimizer's relative stop
+    # tolerance times the criterion when that is larger.
     stopped_short_reported <- FALSE
     # Only sparse Gaussian fits run the final Newton refinement.
     family <- object$family
@@ -176,7 +194,9 @@ fit_diagnostics <- function(object) {
         paste0(' ', toupper(substr(advice, 1, 1)), substring(advice, 2), '.')
     } else ''
     predicted <- diagnostics$predicted_decrease
-    if (length(predicted) == 1L && is.finite(predicted) && predicted > 0.1) {
+    stopped_short_threshold <- .cdrgam_stopped_short_threshold(object)
+    if (length(predicted) == 1L && is.finite(predicted) &&
+            predicted > stopped_short_threshold) {
         stopped_short_reported <- TRUE
         add_reason(
             'optimizer_stopped_short',

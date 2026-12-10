@@ -171,9 +171,66 @@ stopifnot(identical(curvature$status, 'computed'))
 stopifnot(isSymmetric(unname(curvature$hessian)))
 stopifnot(identical(nrow(curvature$hessian), length(fit$sp)))
 stopifnot(is.logical(curvature$positive_definite))
+stopifnot(identical(names(curvature$timings), c("inverse", "row_terms",
+    "likelihood_directions", "pair_traces", "assembly")),
+    all(curvature$timings >= 0))
 diagnostics <- fit_diagnostics(fit)
 stopifnot(identical(diagnostics$hessian_positive_definite,
     curvature$positive_definite))
+# The fit records the Newton polish, and an accepted step lowered the
+# criterion that the fit reports.
+polish <- curvature$newton_polish
+stopifnot(is.list(polish), is.character(polish$status))
+if (identical(polish$status, 'accepted')) {
+    stopifnot(polish$criterion_after < polish$criterion_before,
+        isTRUE(all.equal(fit$optimizer$value, polish$criterion_after)))
+}
+
+# On a quadratic criterion one polish step reaches the minimum, and a step
+# that does not lower the criterion is rejected.
+target <- c(1.5, -0.5)
+curve <- matrix(c(4, 1, 1, 3), 2)
+quadratic <- function(x) 100 + 0.5 * sum((x - target) * (curve %*% (x - target)))
+start <- c(0, 0)
+evaluate <- function(x, need_score=FALSE) list(
+    criterion=quadratic(x), solution=list(x=x),
+    score=drop(curve %*% (x - target))
+)
+optimization <- list(par=start, value=quadratic(start),
+    gradient=drop(curve %*% (start - target)), convergence=1L,
+    gradient_tolerance=1e-6, message='stopped')
+polished <- cdrgam:::.cdrgam_gaulss_newton_polish(
+    evaluate, list(hessian=curve, positive_definite=TRUE), optimization,
+    list(lower=-25, upper=25), list(optimizer_relative_tolerance=1e-6)
+)
+stopifnot(isTRUE(polished$accepted),
+    max(abs(polished$optimization$par - target)) < 1e-10,
+    identical(polished$optimization$convergence, 0L),
+    polished$newton$predicted_decrease < 1e-12)
+flat <- cdrgam:::.cdrgam_gaulss_newton_polish(
+    function(x, need_score=FALSE) list(criterion=1e6, solution=list()),
+    list(hessian=curve, positive_definite=TRUE), optimization,
+    list(lower=-25, upper=25), list(optimizer_relative_tolerance=1e-6)
+)
+stopifnot(!isTRUE(flat$accepted), identical(flat$record$status,
+    'no_improvement'))
+indefinite <- cdrgam:::.cdrgam_gaulss_newton_polish(
+    evaluate, list(hessian=curve, positive_definite=FALSE), optimization,
+    list(lower=-25, upper=25), list(optimizer_relative_tolerance=1e-6)
+)
+stopifnot(identical(indefinite$record$status, 'not_applicable'))
+
+# The stopped-short threshold is 0.1, or the relative stop tolerance times
+# the criterion when larger.
+threshold <- cdrgam:::.cdrgam_stopped_short_threshold
+stopifnot(
+    threshold(list(optimizer=list(value=734873),
+        sparse=list(control=list(optimizer_relative_tolerance=1e-6)))) ==
+        734873e-6,
+    threshold(list(optimizer=list(value=1000),
+        sparse=list(control=list(optimizer_relative_tolerance=1e-6)))) == 0.1,
+    threshold(list(optimizer=list(value=1e7))) == 0.1
+)
 skipped <- cdrgam(
     list(
         location=response ~ s(subject, bs='re') +

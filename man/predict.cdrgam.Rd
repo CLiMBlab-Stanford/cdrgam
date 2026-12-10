@@ -30,6 +30,7 @@
   se.fit = FALSE,
   chunk_size = 10000,
   unconditional = FALSE,
+  se_chunk_size = 2000L,
   ...
 )
 
@@ -54,6 +55,10 @@ distribution parameter.}
 
 \item{unconditional}{Use the covariance corrected for smoothing-parameter
 uncertainty. Distributional fits do not provide it and stop.}
+
+\item{se_chunk_size}{Rows whose standard errors a sparse distributional fit
+solves together. Each block holds a dense solution with one column per
+row and one row per coefficient.}
 }
 \value{
 A prediction vector, linear-predictor matrix, or list containing

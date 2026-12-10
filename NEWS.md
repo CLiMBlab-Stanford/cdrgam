@@ -1,4 +1,53 @@
-# cdrgam (development version)
+# cdrgam 0.6.0
+
+- The exact outer Hessian of a sparse `gaulss` fit computes its traces on a
+  CUDA GPU when the suggested torch package sees one and the traces do not
+  fit in memory as dense matrices. The option `cdrgam.device` selects
+  `"auto"` (the default), `"cpu"`, or `"cuda"`. At 7,002 coefficients the
+  dense CPU traces took 93 s and the GPU traces about 450 s, so the GPU
+  replaces only the slower blocked CPU path. The Hessian records the seconds
+  spent in each stage in `outer_curvature$timings`.
+
+- `irf()`, `prepare_cdrgam()` and `cdrgam()` accept `max_events`, which links
+  only the most recent impulses of each response's window, counting one at
+  the response time. A model-level value is inherited by every IRF, including
+  the implicit `irf(1)`, and prediction relinks new data with the stored cap.
+  Without a cap, a linear IRF sums every impulse in its window, so a series
+  with many impulses per window, such as fast self-paced reading, can receive
+  predictions far from its training range.
+
+- A sparse `gaulss` fit takes one Newton step with the exact outer Hessian
+  after the outer optimizer stops, halving it until the -2 LAML criterion
+  decreases and keeping it only then; `outer_curvature$newton_polish`
+  records the result. The relative stop rule could end a fit in a flat
+  valley, where a Newton step was predicted to lower the criterion by 0.25.
+
+- `fit_diagnostics()` reports `optimizer_stopped_short` from the predicted
+  Newton decrease only when it exceeds 0.1 and the optimizer's relative stop
+  tolerance times the criterion. The fixed 0.1 was stricter than the stop
+  rule for criteria above 100,000 at the default tolerance.
+
+- Preparing a formula warns when a tensor IRF lacks a lower-order term that
+  its centering assumes. Smooth non-lag marginals are centered, so a
+  response-time marginal needs the same IRF with `k_t=NULL`, and a smooth
+  predictor marginal needs the IRF without that predictor, such as
+  `irf(1)`; without them the stationary response, or the part constant in
+  that predictor, is constrained to zero. A model-level `k_t` with no
+  stationary copies of its IRFs fitted only time-varying deviations, and
+  fitted its training data worse than the stationary model.
+
+- Standard errors from `predict()` on a sparse `gaulss` fit are solved in
+  blocks of `se_chunk_size` rows (default 2,000). Before, all rows were
+  solved at once, so a dense coefficients-by-rows solution had to fit in
+  memory; predicting a 24,542-coefficient fit on a validation set ran for
+  25 minutes and exceeded 32 GB. `predict_components()` now derives the
+  response-scale estimates and standard errors of a sparse `gaulss` fit from
+  the link scale, so it solves once rather than twice.
+
+- `effect_catalog()` lists the predictors of each term in a distributional
+  fit. It listed none, because these fits store no preparation
+  specification, so effect queries that set or referenced a predictor by
+  name held it at its training mean and plotted IRFs close to zero.
 
 - A sparse `gaulss` fit computes the exact outer Hessian of its -2 REML
   criterion after the optimizer stops and stores it in

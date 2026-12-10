@@ -5389,6 +5389,19 @@
     list(
         optimization=optimization,
         solution=solution,
+        evaluate=evaluate,
+        bounds=list(lower=lower_bound, upper=upper_bound),
+        finish_checkpoint=function(evaluation, optimization) {
+            write_checkpoint(
+                optimization$par, evaluation, phase='exact',
+                stage=if (identical(optimization$convergence, 0L)) {
+                    'complete'
+                } else 'optimization',
+                optimization=if (identical(optimization$convergence, 0L)) {
+                    optimization
+                }
+            )
+        },
         evaluations=evaluations,
         score_evaluations=score_evaluations,
         stochastic_score_evaluations=stochastic_score_evaluations,
@@ -5759,6 +5772,36 @@
             reporter=reporter
         )
     }
+    if (!is.null(result$evaluate) &&
+            identical(outer_curvature$status, 'computed')) {
+        polish <- .cdrgam_gaulss_newton_polish(
+            result$evaluate, outer_curvature, result$optimization,
+            result$bounds, control, reporter=reporter
+        )
+        if (isTRUE(polish$accepted)) {
+            solution <- polish$evaluation$solution
+            result$solution <- solution
+            result$optimization <- polish$optimization
+        }
+        # Evaluations during the polish rewrite the checkpoint stage, so the
+        # final state is written again.
+        if (!polish$record$status %in% c(
+                'not_applicable', 'already_polished')) {
+            result$finish_checkpoint(
+                if (isTRUE(polish$accepted)) polish$evaluation else
+                    result$evaluate(result$optimization$par, need_score=TRUE),
+                result$optimization
+            )
+        }
+        outer_curvature$newton_polish <- polish$record
+        if (!is.null(polish$newton)) {
+            outer_curvature$predicted_decrease <-
+                polish$newton$predicted_decrease
+            outer_curvature$newton_step_max <- polish$newton$newton_step_max
+        }
+    }
+    result$evaluate <- NULL
+    result$finish_checkpoint <- NULL
     dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
     ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
     coefficient_names <- unlist(Map(function(parameter, assembly) {
@@ -6005,6 +6048,9 @@
     output
 }
 
+#' @param se_chunk_size Rows whose standard errors a sparse distributional fit
+#'   solves together. Each block holds a dense solution with one column per
+#'   row and one row per coefficient.
 #' @rdname predict.cdrgam
 #' @export
 predict.cdrgam_distributional_sparse <- function(
@@ -6014,6 +6060,7 @@ predict.cdrgam_distributional_sparse <- function(
         se.fit=FALSE,
         chunk_size=10000,
         unconditional=FALSE,
+        se_chunk_size=2000L,
         ...
 ) {
     type <- match.arg(type)
@@ -6048,14 +6095,10 @@ predict.cdrgam_distributional_sparse <- function(
             X %*% object$coefficients[range] + assembled$offset
         )
         if (isTRUE(se.fit)) {
-            selector <- Matrix::Matrix(
-                0, nrow=length(object$coefficients), ncol=nrow(X), sparse=TRUE
+            standard_errors[, parameter] <- .cdrgam_distributional_sparse_se(
+                object$sparse$factor, X, range, length(object$coefficients),
+                se_chunk_size
             )
-            selector[range, ] <- Matrix::t(X)
-            solved <- .cdr_factor_solve(object$sparse$factor, selector)
-            standard_errors[, parameter] <- sqrt(pmax(
-                0, Matrix::rowSums(X * Matrix::t(solved[range, , drop=FALSE]))
-            ))
         }
     }
     fit <- links
@@ -6068,6 +6111,24 @@ predict.cdrgam_distributional_sparse <- function(
     }
     if (!isTRUE(se.fit)) return(fit)
     list(fit=fit, se.fit=standard_errors)
+}
+
+# Standard errors of one parameter's linear predictor, x' H^-1 x for each
+# row x of X, whose columns are the coefficients in `range` of `total`. The
+# rows are solved in blocks of `chunk_size`, so the dense solution never
+# holds more than total x chunk_size values.
+.cdrgam_distributional_sparse_se <- function(factor, X, range, total, chunk_size) {
+    chunk_size <- max(1L, as.integer(chunk_size))
+    output <- numeric(nrow(X))
+    for (start in seq.int(1L, nrow(X), by=chunk_size)) {
+        rows <- start:min(nrow(X), start + chunk_size - 1L)
+        block <- X[rows, , drop=FALSE]
+        rhs <- matrix(0, total, length(rows))
+        rhs[range, ] <- as.matrix(Matrix::t(block))
+        solved <- as.matrix(.cdr_factor_solve(factor, rhs))[range, , drop=FALSE]
+        output[rows] <- sqrt(pmax(0, Matrix::rowSums(block * t(solved))))
+    }
+    output
 }
 
 #' @export
@@ -6491,7 +6552,7 @@ summary.cdrgam_distributional_sparse <- function(
 .cdrgam_gaulss_outer_hessian <- function(
         assemblies, solution, sp, family, workers=1L, block_rows=128L,
         row_chunk=2048L, trace_method=c('auto', 'dense', 'blocked'),
-        memory_bytes=NULL, blas_threads=workers
+        memory_bytes=NULL, blas_threads=workers, device=NULL
 ) {
     b <- .cdrgam_gaulss_b(family)
     dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
@@ -6515,10 +6576,18 @@ summary.cdrgam_distributional_sparse <- function(
         ), 'generalMatrix')
     })
     beta <- solution$coefficients
+    clock <- proc.time()[['elapsed']]
+    timings <- numeric()
+    lap <- function(stage) {
+        now <- proc.time()[['elapsed']]
+        timings[[stage]] <<- now - clock
+        clock <<- now
+    }
     inverse <- as.matrix(Matrix::solve(solution$factor, Matrix::Diagonal(p)))
     inverse <- (inverse + t(inverse)) / 2
     penalty_beta <- sapply(penalties, function(D) as.numeric(D %*% beta))
     betas <- -inverse %*% penalty_beta
+    lap('inverse')
     residual <- solution$residuals
     q <- exp(solution$linear_predictors[, 'scale'])
     weights <- solution$prior_weights
@@ -6590,6 +6659,7 @@ summary.cdrgam_distributional_sparse <- function(
     })
     trace_vector <- Reduce(`+`, lapply(results, `[[`, 'trace'))
     rm(results)
+    lap('row_terms')
     adjoint <- as.numeric(inverse %*% trace_vector)
     likelihood <- .cdrgam_gaulss_sparse_hessian_directions(
         assemblies, solution, betas, b, workers=workers
@@ -6598,6 +6668,7 @@ summary.cdrgam_distributional_sparse <- function(
         Matrix::forceSymmetric(penalties[[k]] + likelihood[[k]], uplo='U')
     })
     rm(likelihood)
+    lap('likelihood_directions')
     first_adjoint <- sapply(first, function(dH) as.numeric(dH %*% adjoint))
     penalty_adjoint <- sapply(penalties, function(D) as.numeric(D %*% adjoint))
     # tr(Z dH_j Z dH_k). The dense path forms every G_j = Z dH_j with BLAS
@@ -6613,7 +6684,35 @@ summary.cdrgam_distributional_sparse <- function(
         trace_method <- if (is.finite(memory_bytes) &&
                 dense_bytes <= 0.5 * memory_bytes) 'dense' else 'blocked'
     }
-    pair_traces <- if (identical(trace_method, 'dense')) {
+    # The dense CPU path is faster than the CUDA kernel whenever it fits in
+    # memory: at 7,002 coefficients and 24 smoothing parameters the dense
+    # traces took 93 s on 8 cores and the CUDA traces about 450 s on an
+    # A100. CUDA replaces only the blocked path, unless requested
+    # explicitly. On CUDA the traces cost about 4 nnz(dH) p per matrix for
+    # the blocks and 2 K^2 p^2 for their Gram, and need Z and one block pair
+    # on the device.
+    requested_device <- if (is.null(device)) .cdr_device_option() else device
+    if (identical(trace_method, 'blocked') ||
+            identical(requested_device, 'cuda')) {
+        nonzeros <- sum(vapply(first, function(dH) {
+            length(methods::as(methods::as(dH, 'generalMatrix'),
+                'CsparseMatrix')@x)
+        }, numeric(1)))
+        trace_flops <- 4 * nonzeros * p + 2 * count^2 * p^2
+        trace_device <- .cdr_device_select(
+            trace_flops, 8 * p^2 + 2 * count * 16 * p * 8 +
+                .cdr_torch_sparse_bytes(max(nonzeros / count)),
+            device=device, stage='outer_hessian_traces'
+        )
+        if (identical(trace_device, 'cuda')) trace_method <- 'cuda'
+    }
+    pair_traces <- if (identical(trace_method, 'cuda')) {
+        free <- .cdr_cuda_free_bytes()
+        if (!is.finite(free)) free <- 0
+        .cdr_pair_traces_cuda(
+            inverse, first, budget_bytes=0.85 * free
+        )$traces
+    } else if (identical(trace_method, 'dense')) {
         .cdrgam_with_blas_threads(blas_threads, {
             products <- matrix(0, p * p, count)
             transposed <- matrix(0, p * p, count)
@@ -6660,6 +6759,7 @@ summary.cdrgam_distributional_sparse <- function(
         traces <- Reduce(`+`, parts)
         (traces + t(traces)) / 2
     }
+    lap('pair_traces')
     penalty_hessian <- matrix(0, count, count)
     offset <- 0L
     for (parameter in names(assemblies)) {
@@ -6697,7 +6797,105 @@ summary.cdrgam_distributional_sparse <- function(
             pair_traces[j, k] - penalty_hessian[j, k]
         output[j, k] <- output[k, j] <- value
     }
+    lap('assembly')
+    attr(output, 'trace_method') <- trace_method
+    attr(output, 'timings') <- timings
     output
+}
+
+# Takes one safeguarded Newton step on the free log smoothing parameters
+# with the exact outer Hessian computed at the BFGS endpoint, so a fit that
+# met the relative stop rule in a flat valley still reaches the quadratic
+# optimum. Parameters on a boundary or with negligible curvature stay fixed.
+# The step is halved until the criterion decreases and is kept only then.
+# After an accepted step the Hessian is not recomputed: the predicted
+# decrease reported afterwards uses the new gradient with the endpoint
+# Hessian, which `hessian_point` records.
+.cdrgam_gaulss_newton_polish <- function(
+        evaluate, curvature, optimization, bounds, control, reporter=NULL
+) {
+    if (isTRUE(optimization$newton_polished)) {
+        return(list(accepted=FALSE, record=list(status='already_polished')))
+    }
+    log_sp <- as.numeric(optimization$par)
+    hessian <- unname(curvature$hessian)
+    gradient <- as.numeric(optimization$gradient)
+    if (!length(log_sp) || length(gradient) != length(log_sp) ||
+            !isTRUE(curvature$positive_definite)) {
+        return(list(accepted=FALSE, record=list(status='not_applicable')))
+    }
+    rtol <- control$optimizer_relative_tolerance
+    tolerance <- if (is.null(rtol)) 1e-3 else {
+        max(1e-3, rtol * abs(optimization$value))
+    }
+    lower <- rep_len(as.numeric(bounds$lower), length(log_sp))
+    upper <- rep_len(as.numeric(bounds$upper), length(log_sp))
+    refinement <- .sparse_newton_refinement(
+        objective=function(parameters) evaluate(parameters)$criterion,
+        curvature=function(parameters) list(
+            gradient=gradient, hessian=hessian
+        ),
+        log_sp=log_sp,
+        value=optimization$value,
+        lower=lower,
+        upper=upper,
+        boundary=function(hessian, log_sp) .sparse_outer_hessian_boundary(
+            hessian, log_sp, curvature_tolerance=0.05, log_sp_threshold=8
+        ),
+        max_steps=1L,
+        tolerance=tolerance,
+        reporter=reporter
+    )
+    record <- list(
+        status=if (refinement$improved) 'accepted' else refinement$status,
+        tolerance=tolerance,
+        criterion_before=optimization$value,
+        criterion_after=refinement$value,
+        hessian_point='endpoint'
+    )
+    if (!refinement$improved) return(list(accepted=FALSE, record=record))
+    evaluation <- evaluate(refinement$log_sp, need_score=TRUE)
+    if (is.null(evaluation$solution) ||
+            !(evaluation$criterion < optimization$value)) {
+        record$status <- 'rejected_on_reevaluation'
+        return(list(accepted=FALSE, record=record))
+    }
+    updated <- optimization
+    updated$newton_polished <- TRUE
+    updated$par <- refinement$log_sp
+    updated$value <- evaluation$criterion
+    updated$gradient <- as.numeric(evaluation$score)
+    projected <- updated$gradient
+    projected[updated$par <= lower + 1e-10 & projected > 0] <- 0
+    projected[updated$par >= upper - 1e-10 & projected < 0] <- 0
+    updated$projected_gradient <- projected
+    if (is.numeric(updated$gradient_tolerance) &&
+            max(abs(projected)) <= updated$gradient_tolerance &&
+            !identical(updated$convergence, 0L)) {
+        updated$convergence <- 0L
+        updated$message <- paste0(
+            updated$message, '; Newton polish reached the outer tolerance'
+        )
+    }
+    record$criterion_after <- evaluation$criterion
+    record$step_max <- max(abs(updated$par - log_sp))
+    boundary <- .sparse_outer_hessian_boundary(
+        hessian, updated$par, curvature_tolerance=0.05, log_sp_threshold=8
+    )
+    interior <- setdiff(seq_along(log_sp), boundary)
+    newton <- if (length(interior)) .sparse_newton_summary(
+        hessian[interior, interior, drop=FALSE], updated$gradient[interior],
+        updated$value
+    )
+    if (!is.null(reporter)) reporter$emit(
+        1L, event='Newton polish accepted',
+        decrease=format(optimization$value - evaluation$criterion, digits=5),
+        predicted_decrease=if (is.null(newton)) 'none' else {
+            format(newton$predicted_decrease, digits=5)
+        }
+    )
+    list(accepted=TRUE, evaluation=evaluation, optimization=updated,
+        newton=newton, record=record)
 }
 
 # The exact outer Hessian at the reported REML optimum of a sparse gaulss
@@ -6773,6 +6971,9 @@ summary.cdrgam_distributional_sparse <- function(
         1L, event='exact outer Hessian complete',
         seconds=format(seconds, digits=5),
         trace_method=attr(hessian, 'trace_method'),
+        stage_seconds=paste(names(attr(hessian, 'timings')),
+            format(attr(hessian, 'timings'), digits=4, trim=TRUE),
+            sep='=', collapse=','),
         positive_definite=positive_definite,
         minimum_eigenvalue=if (length(eigenvalues)) {
             format(min(eigenvalues), digits=5)

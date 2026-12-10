@@ -139,3 +139,17 @@ for (method in c('dense', 'blocked')) {
     stopifnot(max(abs(scalable - hessian)) <= 1e-9 * max(1, max(abs(hessian))))
 }
 cat('scalable gaulss outer Hessian checks passed\n')
+
+# summary() forms the dense covariance when about four p x p matrices fit in
+# half of the available memory, unless cdrgam.max_vcov_elements is set.
+allowed <- cdrgam:::.cdrgam_summary_vcov_allowed
+previous <- options(cdrgam.max_vcov_elements=100, cdrgam.memory_limit_bytes=NULL)
+stopifnot(allowed(10), !allowed(11))
+options(cdrgam.max_vcov_elements=NULL)
+process_rss <- max(c(
+    cdrgam:::.cdrgam_proc_memory('VmRSS'), cdrgam:::.cdrgam_r_memory()
+), na.rm=TRUE)
+options(cdrgam.memory_limit_bytes=process_rss + 64e6)
+stopifnot(allowed(900), !allowed(1100))
+options(previous)
+cat('summary covariance memory checks passed\n')

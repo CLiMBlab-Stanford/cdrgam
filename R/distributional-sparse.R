@@ -6069,6 +6069,21 @@ logLik.cdrgam_distributional_sparse <- function(object, ...) {
     value
 }
 
+# Whether summary() may form the dense p x p covariance of a sparse
+# distributional fit. An explicit cdrgam.max_vcov_elements bounds p^2.
+# Otherwise the summary holds about four dense p x p matrices, and they must
+# fit in half of the available memory; without a memory reading, the bound
+# is 2e8 elements.
+.cdrgam_summary_vcov_allowed <- function(dimension) {
+    limit <- getOption('cdrgam.max_vcov_elements')
+    if (!is.null(limit)) return(dimension^2 <= limit)
+    available <- .cdrgam_memory_availability()$available_bytes
+    if (length(available) != 1L || !is.finite(available)) {
+        return(dimension^2 <= 2e8)
+    }
+    4 * 8 * dimension^2 <= 0.5 * available
+}
+
 #' @export
 summary.cdrgam_distributional_sparse <- function(
         object, dispersion=NULL, freq=FALSE, re.test=TRUE,
@@ -6076,10 +6091,11 @@ summary.cdrgam_distributional_sparse <- function(
 ) {
     shim <- object
     dimension <- length(object$coefficients)
-    if (dimension^2 > getOption('cdrgam.max_vcov_elements', 2e8)) {
+    if (!.cdrgam_summary_vcov_allowed(dimension)) {
         stop(
-            'The summary covariance exceeds cdrgam.max_vcov_elements; ',
-            'increase the option or request selected inference with estimate_irf()'
+            'The summary covariance of ', dimension, ' coefficients needs ',
+            'more memory than is available; set cdrgam.max_vcov_elements to ',
+            'allow it or request selected inference with estimate_irf()'
         )
     }
     shim$Vp <- as.matrix(.cdr_factor_solve(

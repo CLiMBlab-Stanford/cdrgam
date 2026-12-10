@@ -1,5 +1,12 @@
 # cdrgam (development version)
 
+- `summary()` of a sparse distributional fit forms its dense covariance
+  when about four p x p matrices fit in half of the available memory. It
+  refused above a fixed 2e8 elements (about 14,000 coefficients) whatever
+  the memory, which failed a 24,542-coefficient `gaulss` fit with 192 GB
+  after it converged. An explicit `cdrgam.max_vcov_elements` still sets
+  the limit.
+
 - When the observed penalized Hessian of a sparse `gaulss` fit cannot be
   factored or gives no descent direction, the joint inner solver tries a
   modified Newton step before falling back to Fisher scoring. The observed

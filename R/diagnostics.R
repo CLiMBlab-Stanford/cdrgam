@@ -57,6 +57,15 @@ fit_diagnostics <- function(object) {
             condition_indicator=object$sparse$condition_indicator,
             hessian_positive_definite=NA
         )
+        curvature <- object$distributional$outer_curvature
+        if (identical(curvature$status, 'computed')) {
+            diagnostics$hessian_positive_definite <-
+                curvature$positive_definite
+            diagnostics$predicted_decrease <- curvature$predicted_decrease
+            diagnostics$newton_step_max <- curvature$newton_step_max
+            diagnostics$hessian_negative_directions <-
+                curvature$negative_directions
+        }
         return(.cdrgam_finalize_fit_diagnostics(object, diagnostics))
     }
     if (inherits(object, 'cdrgam_sparse')) {

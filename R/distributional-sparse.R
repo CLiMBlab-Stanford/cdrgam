@@ -5477,7 +5477,7 @@
         'cores', 'gradient',
         'gradient_probes', 'gradient_workers', 'score_batch_size',
         'qncv_batch_size', 'warmup', 'efs_maxit',
-        'exact_inner_relative_tolerance'
+        'exact_inner_relative_tolerance', 'outer_hessian'
     )
     unknown <- setdiff(names(sparse_control), allowed)
     if (length(unknown)) {
@@ -5643,6 +5643,9 @@
     control$cores <- cores
     control$inner_blas_threads <- cores
     control$gradient_method <- gradient_method
+    control$outer_hessian <- if (is.null(sparse_control$outer_hessian)) {
+        'auto'
+    } else match.arg(sparse_control$outer_hessian, c('auto', 'always', 'never'))
     warmup_requested <- if (is.null(sparse_control$warmup)) 'auto' else {
         match.arg(sparse_control$warmup, c('auto', 'efs', 'stochastic', 'none'))
     }
@@ -5750,6 +5753,12 @@
         control$gradient_design_cache <- result$score_plan$design_cache
     }
     solution <- result$solution
+    outer_curvature <- if (qncv) NULL else {
+        .cdrgam_gaulss_outer_curvature(
+            assemblies, solution, family, result$optimization, control,
+            reporter=reporter
+        )
+    }
     dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
     ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
     coefficient_names <- unlist(Map(function(parameter, assembly) {
@@ -5837,6 +5846,7 @@
             score_plan=result$score_plan,
             stochastic_score_plan=result$stochastic_score_plan,
             efs_warmup=result$efs_warmup,
+            outer_curvature=outer_curvature,
             qncv=if (qncv) list(
                 minimum_determinant=solution$qncv$minimum_determinant,
                 response_batch_size=solution$qncv$batch_size
@@ -6688,4 +6698,102 @@ summary.cdrgam_distributional_sparse <- function(
         output[j, k] <- output[k, j] <- value
     }
     output
+}
+
+# The exact outer Hessian at the reported REML optimum of a sparse gaulss
+# fit, with the curvature summary that Gaussian sparse fits record:
+# positive definiteness over the smoothing parameters not at a boundary, the
+# Newton step's predicted decrease of the -2 REML criterion, and directions
+# of negative curvature. `control$outer_hessian` is `auto`, which skips the
+# Hessian when its dense inverse and trace blocks would need more than half
+# of the available memory, `always`, or `never`.
+.cdrgam_gaulss_outer_curvature <- function(
+        assemblies, solution, family, optimization, control, reporter=NULL,
+        memory_bytes=NULL, block_rows=128L
+) {
+    requested <- control$outer_hessian
+    if (is.null(requested)) requested <- 'auto'
+    if (identical(requested, 'never')) return(list(status='not_requested'))
+    p <- sum(vapply(assemblies, `[[`, integer(1), 'dimension'))
+    count <- sum(vapply(assemblies, function(assembly) {
+        length(assembly$penalty_components)
+    }, integer(1)))
+    workers <- max(1L, as.integer(control$cores))
+    required_bytes <- 8 * p^2 + workers * 2 * count * block_rows * p * 8
+    if (is.null(memory_bytes)) {
+        memory_bytes <- .cdrgam_memory_availability()$available_bytes
+    }
+    if (identical(requested, 'auto') && length(memory_bytes) == 1L &&
+            is.finite(memory_bytes) && required_bytes > 0.5 * memory_bytes) {
+        return(list(status='skipped_memory', required_bytes=required_bytes,
+            available_bytes=memory_bytes))
+    }
+    if (!is.null(reporter)) reporter$phase(
+        'exact outer Hessian', smoothing_parameters=count, dimension=p,
+        required_megabytes=format(required_bytes / 2^20, digits=4)
+    )
+    started <- proc.time()[['elapsed']]
+    hessian <- tryCatch(
+        .cdrgam_gaulss_outer_hessian(
+            assemblies, solution, solution$sp, family, workers=workers,
+            block_rows=block_rows, memory_bytes=memory_bytes
+        ),
+        error=function(error) error
+    )
+    seconds <- proc.time()[['elapsed']] - started
+    if (inherits(hessian, 'error')) {
+        return(list(status='failed', message=conditionMessage(hessian),
+            seconds=seconds))
+    }
+    log_sp <- log(solution$sp)
+    boundary <- .sparse_outer_hessian_boundary(
+        hessian, log_sp, curvature_tolerance=0.05, log_sp_threshold=8
+    )
+    interior <- setdiff(seq_len(count), boundary)
+    eigenvalues <- if (length(interior)) eigen(
+        hessian[interior, interior, drop=FALSE], symmetric=TRUE,
+        only.values=TRUE
+    )$values else numeric()
+    positive_definite <- if (!length(eigenvalues)) NA else {
+        all(is.finite(eigenvalues)) &&
+            min(eigenvalues) > sqrt(.Machine$double.eps)
+    }
+    gradient <- as.numeric(optimization$gradient)
+    newton <- if (length(interior) && length(gradient) == count) {
+        .sparse_newton_summary(
+            hessian[interior, interior, drop=FALSE], gradient[interior],
+            optimization$value
+        )
+    } else list(predicted_decrease=NA_real_, newton_step_max=NA_real_)
+    sp_names <- unlist(lapply(names(assemblies), function(parameter) {
+        paste0(parameter, ':', assemblies[[parameter]]$sp_names)
+    }), use.names=FALSE)
+    dimnames(hessian) <- list(sp_names, sp_names)
+    if (!is.null(reporter)) reporter$emit(
+        1L, event='exact outer Hessian complete',
+        seconds=format(seconds, digits=5),
+        trace_method=attr(hessian, 'trace_method'),
+        positive_definite=positive_definite,
+        minimum_eigenvalue=if (length(eigenvalues)) {
+            format(min(eigenvalues), digits=5)
+        } else 'none',
+        predicted_decrease=format(newton$predicted_decrease, digits=5)
+    )
+    list(
+        status='computed',
+        hessian=hessian,
+        boundary=sp_names[boundary],
+        eigenvalues=eigenvalues,
+        positive_definite=positive_definite,
+        predicted_decrease=newton$predicted_decrease,
+        newton_step_max=newton$newton_step_max,
+        negative_directions=if (identical(positive_definite, FALSE)) {
+            .sparse_negative_curvature_directions(
+                hessian, interior, sp_names, log_sp
+            )
+        },
+        seconds=seconds,
+        trace_method=attr(hessian, 'trace_method'),
+        timings=attr(hessian, 'timings')
+    )
 }

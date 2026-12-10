@@ -153,3 +153,37 @@ options(cdrgam.memory_limit_bytes=process_rss + 64e6)
 stopifnot(allowed(900), !allowed(1100))
 options(previous)
 cat('summary covariance memory checks passed\n')
+
+# A sparse gaulss fit records the exact outer Hessian at its optimum, and the
+# fit diagnostics report its curvature.
+fit <- cdrgam(
+    list(
+        location=response ~ s(subject, bs='re') +
+            irf(location_signal, window=c(0, 1.5), k_l=5) - irf(1),
+        scale=~ s(subject, bs='re') +
+            irf(scale_signal, window=c(0, 1.5), k_l=5) - irf(1)
+    ),
+    impulses, responses, family='gaulss', series='subject',
+    history='ragged', backend='sparse'
+)
+curvature <- fit$distributional$outer_curvature
+stopifnot(identical(curvature$status, 'computed'))
+stopifnot(isSymmetric(unname(curvature$hessian)))
+stopifnot(identical(nrow(curvature$hessian), length(fit$sp)))
+stopifnot(is.logical(curvature$positive_definite))
+diagnostics <- fit_diagnostics(fit)
+stopifnot(identical(diagnostics$hessian_positive_definite,
+    curvature$positive_definite))
+skipped <- cdrgam(
+    list(
+        location=response ~ s(subject, bs='re') +
+            irf(location_signal, window=c(0, 1.5), k_l=5) - irf(1),
+        scale=~ s(subject, bs='re') +
+            irf(scale_signal, window=c(0, 1.5), k_l=5) - irf(1)
+    ),
+    impulses, responses, family='gaulss', series='subject',
+    history='ragged', backend='sparse',
+    sparse_control=list(outer_hessian='never')
+)
+stopifnot(identical(skipped$distributional$outer_curvature$status,
+    'not_requested'))

@@ -2288,7 +2288,13 @@ prepare_cdrgam <- function(
 #'   would be selected and no warm start otherwise. The exact phase solves
 #'   each inner fit to `exact_inner_relative_tolerance` (default the tighter
 #'   of `1e-11` and `inner_relative_tolerance`), so that criterion noise from
-#'   the inner fit stays below the trust-region improvements;
+#'   the inner fit stays below the trust-region improvements; after the
+#'   optimizer stops, `outer_hessian` controls the exact outer Hessian of
+#'   the criterion, which fills the curvature fields of [fit_diagnostics()]:
+#'   `"auto"` (the default) computes it when its dense inverse and trace
+#'   blocks fit in half of the available memory, `"always"` computes it
+#'   regardless, and `"never"` skips it. At 24,542 coefficients and 54
+#'   smoothing parameters it takes several hours;
 #'   `"auto"` compares predicted exact-score time and memory with the cost of
 #'   finite differences after the first objective factorization;
 #'   `gradient_workers` optionally overrides the automatically selected number

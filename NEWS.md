@@ -1,5 +1,15 @@
 # cdrgam (development version)
 
+- A sparse `gaulss` fit computes the exact outer Hessian of its -2 REML
+  criterion after the optimizer stops and stores it in
+  `fit$distributional$outer_curvature`. `fit_diagnostics()` now reports
+  whether it is positive definite at the interior smoothing parameters, the
+  predicted decrease of a Newton step, and directions of negative curvature,
+  as for Gaussian sparse fits; these were missing before. The
+  `sparse_control` option `outer_hessian` (`"auto"`, `"always"`, `"never"`)
+  controls it; `"auto"` skips it when it would need more than half of the
+  available memory.
+
 - `summary()` of a sparse distributional fit forms its dense covariance
   when about four p x p matrices fit in half of the available memory. It
   refused above a fixed 2e8 elements (about 14,000 coefficients) whatever

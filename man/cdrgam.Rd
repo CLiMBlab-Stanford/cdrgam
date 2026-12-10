@@ -222,7 +222,13 @@ start; and \code{"auto"} (the default) uses \code{"efs"} whenever \code{"hybrid"
 would be selected and no warm start otherwise. The exact phase solves
 each inner fit to \code{exact_inner_relative_tolerance} (default the tighter
 of \code{1e-11} and \code{inner_relative_tolerance}), so that criterion noise from
-the inner fit stays below the trust-region improvements;
+the inner fit stays below the trust-region improvements; after the
+optimizer stops, \code{outer_hessian} controls the exact outer Hessian of
+the criterion, which fills the curvature fields of \code{\link[=fit_diagnostics]{fit_diagnostics()}}:
+\code{"auto"} (the default) computes it when its dense inverse and trace
+blocks fit in half of the available memory, \code{"always"} computes it
+regardless, and \code{"never"} skips it. At 24,542 coefficients and 54
+smoothing parameters it takes several hours;
 \code{"auto"} compares predicted exact-score time and memory with the cost of
 finite differences after the first objective factorization;
 \code{gradient_workers} optionally overrides the automatically selected number

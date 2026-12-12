@@ -30,10 +30,14 @@ reported optimum is not one: either a negative-curvature direction of
 the interior Hessian lies along a single smoothing parameter (listed in
 `hessian_negative_directions`), or, when the analytic Hessian was
 computed, a Newton step would still lower the -2 REML criterion by more
-than 0.1 (`predicted_decrease`). Negative curvature that mixes several
-smoothing parameters is reported as `indefinite_outer_hessian`. Such a
-fit also reports `newton_step_max`, the largest coordinate of that
-Newton step on the log smoothing-parameter scale, and
+than 0.1, or than the optimizer's relative tolerance times the criterion
+when the fit records a larger one (`predicted_decrease`). A sparse
+location-scale fit takes one Newton step with that Hessian before
+reporting, keeps it only when the criterion decreases, and records the
+result in `outer_curvature$newton_polish`. Negative curvature that mixes
+several smoothing parameters is reported as `indefinite_outer_hessian`.
+Such a fit also reports `newton_step_max`, the largest coordinate of
+that Newton step on the log smoothing-parameter scale, and
 `predicted_decrease_floor`, the smallest criterion change resolvable at
 the fitted criterion (`1e-10` times its magnitude, at least `1e-8`). A
 dense generalized block fit whose optimizer stalls on a flat criterion

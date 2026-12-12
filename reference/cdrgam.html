@@ -17,7 +17,7 @@ compiled design will be reused across fits."></head><body>
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.5.3</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -39,7 +39,7 @@ compiled design will be reused across fits."></head><body>
   <main id="main" class="col-md-9"><div class="page-header">
 
       <h1>Fit a continuous-time deconvolutional GAM</h1>
-      <small class="dont-index">Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/main/R/fit.R" class="external-link"><code>R/fit.R</code></a>, <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/main/R/formula.R" class="external-link"><code>R/formula.R</code></a></small>
+      <small class="dont-index">Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/R/fit.R" class="external-link"><code>R/fit.R</code></a>, <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/R/formula.R" class="external-link"><code>R/formula.R</code></a></small>
       <div class="d-none name"><code>cdrgam.Rd</code></div>
     </div>
 
@@ -75,6 +75,7 @@ compiled design will be reused across fits.</p>
 <span>  <span class="va">impulses</span>,</span>
 <span>  <span class="va">responses</span>,</span>
 <span>  window <span class="op">=</span> <span class="cn">NULL</span>,</span>
+<span>  max_events <span class="op">=</span> <span class="cn">NULL</span>,</span>
 <span>  knots_l <span class="op">=</span> <span class="cn">NULL</span>,</span>
 <span>  k_l <span class="op">=</span> <span class="cn">NULL</span>,</span>
 <span>  k_t <span class="op">=</span> <span class="cn">NULL</span>,</span>
@@ -146,9 +147,9 @@ selects the dense reference solver (Gaussian REML, generalized LAML, or
 joint Gaussian location–scale LAML), and <code>"sparse"</code> uses streamed sparse
 Gaussian, supported generalized, or joint Gaussian location–scale
 optimization. Under REML, the distributional sparse solver ends with exact
-outer scores; large systems use matrix-free stochastic scores for a
-warm-up by default, then use safeguarded trust-region BFGS for exact
-refinement. Distributional QNCV uses exact gradients throughout.
+outer scores. Large systems first update the smoothing parameters with
+an extended Fellner-Schall warm-up by default; safeguarded trust-region
+BFGS then refines them with exact scores. Distributional QNCV uses exact gradients throughout.
 Select the Gaussian trust-region optimizer with
 <code>sparse_control=list(gradient="exact", outer_optimizer="bfgs_trust")</code>.</p></dd>
 
@@ -206,12 +207,20 @@ weights, and effective degrees of freedom through the converged PIRLS
 equations. The
 remaining controls below apply to Gaussian sparse fits. The distributional
 sparse solver accepts <code>crossprod_chunk_size</code>, <code>supernodal</code>,
-<code>optimizer_maxit</code>, <code>optimizer_gradient_tolerance</code>,
-<code>optimizer_trust_radius</code>, <code>inner_tolerance</code>,
+<code>optimizer_maxit</code>, <code>optimizer_relative_tolerance</code>,
+<code>optimizer_gradient_tolerance</code>, <code>optimizer_trust_radius</code>,
+<code>inner_tolerance</code>,
 <code>inner_relative_tolerance</code>, <code>inner_maxit</code>, <code>inner_algorithm</code>,
 <code>inner_schur_rank</code>, <code>cores</code>,
 <code>gradient</code>, <code>gradient_probes</code>,
-<code>gradient_workers</code>, <code>score_batch_size</code>, and <code>qncv_batch_size</code>. Its
+<code>gradient_workers</code>, <code>score_batch_size</code>, and <code>qncv_batch_size</code>. Its outer
+optimizer applies the convergence test of mgcv's outer Newton method:
+the largest projected score is at most 5 *
+<code>optimizer_relative_tolerance</code> * |criterion| and the last accepted step
+changed the criterion by at most <code>optimizer_relative_tolerance</code> *
+|criterion|. <code>optimizer_relative_tolerance</code> defaults to mgcv's
+<code>conv.tol</code>, <code>1e-6</code>. Supplying <code>optimizer_gradient_tolerance</code> replaces
+this test with an absolute bound on the largest projected score. Its
 <code>gradient</code> may be
 <code>"auto"</code> (the default), <code>"exact"</code>, or <code>"hybrid"</code>. Automatic selection
 uses exact scores for small joint systems and a deterministic matrix-free
@@ -282,7 +291,18 @@ start; and <code>"auto"</code> (the default) uses <code>"efs"</code> whenever <c
 would be selected and no warm start otherwise. The exact phase solves
 each inner fit to <code>exact_inner_relative_tolerance</code> (default the tighter
 of <code>1e-11</code> and <code>inner_relative_tolerance</code>), so that criterion noise from
-the inner fit stays below the trust-region improvements;
+the inner fit stays below the trust-region improvements; after the
+optimizer stops, <code>outer_hessian</code> controls the exact outer Hessian of
+the criterion, which fills the curvature fields of <code><a href="fit_diagnostics.html">fit_diagnostics()</a></code>:
+<code>"auto"</code> (the default) computes it when its dense inverse and trace
+blocks fit in half of the available memory, <code>"always"</code> computes it
+regardless, and <code>"never"</code> skips it. At 24,542 coefficients and 54
+smoothing parameters it takes several hours on the CPU. When its traces
+do not fit in memory as dense matrices, the Hessian uses a CUDA GPU if
+the suggested torch package sees one, unless
+<code>options(cdrgam.device="cpu")</code> is set; <code>"cuda"</code> requires the GPU and
+<code>"auto"</code> is the default. One Newton step with this Hessian follows,
+kept only when it lowers the criterion;
 <code>"auto"</code> compares predicted exact-score time and memory with the cost of
 finite differences after the first objective factorization;
 <code>gradient_workers</code> optionally overrides the automatically selected number
@@ -451,7 +471,13 @@ scale formula may be one-sided.</p></dd>
 <dd><p>Default inclusive lag window inherited by every <code><a href="irf.html">irf()</a></code> term
 that does not define its own <code>window</code>. <code>NULL</code> retains the term-level
 default <code>c(0, Inf)</code>. Every impulse in the applicable series and window is
-included in the response-level design.</p></dd>
+included in the response-level design unless <code>max_events</code> caps it.</p></dd>
+
+
+<dt id="arg-max-events">max_events<a class="anchor" aria-label="anchor" href="#arg-max-events"></a></dt>
+<dd><p>Optional model-level default for the <code><a href="irf.html">irf()</a></code> history cap:
+the most recent impulses linked to each response. Term-level
+<code>max_events</code> takes precedence.</p></dd>
 
 
 <dt id="arg-knots-l">knots_l<a class="anchor" aria-label="anchor" href="#arg-knots-l"></a></dt>

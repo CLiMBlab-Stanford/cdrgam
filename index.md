@@ -243,7 +243,11 @@ runs serially on Windows. Automatic Hessian selection reads Linux cgroup
 and Slurm limits when available; elsewhere it chooses the lower-memory
 gradient calculation unless `options(cdrgam.memory_limit_bytes=...)`
 supplies a process limit. Threaded BLAS acceleration depends on the R
-distribution and is not required for correctness.
+distribution and is not required for correctness. With the suggested
+torch package and a CUDA GPU, the exact outer Hessian of a sparse
+`gaulss` fit computes its traces on the GPU when they do not fit in
+memory as dense matrices; `options(cdrgam.device="cpu")` disables the
+GPU and `"cuda"` requires it.
 
 ## Tests
 

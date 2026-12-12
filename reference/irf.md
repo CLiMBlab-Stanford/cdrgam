@@ -15,6 +15,7 @@ irf(
   predictor,
   ...,
   window = NULL,
+  max_events = NULL,
   knots_l = NULL,
   k_l = 10,
   k_t = NULL,
@@ -52,6 +53,15 @@ irf(
   response time. `NULL` inherits the model-level `window`; without
   either, the default is `c(0, Inf)`. The minimum must be finite; the
   maximum may be infinite.
+
+- max_events:
+
+  Optional maximum number of impulses in each response's history. When
+  more impulses of a series fall in `window`, only the `max_events` with
+  the latest impulse times are linked, so with a minimum lag of 0 the
+  count includes an impulse at the response time. `NULL`, the default,
+  inherits the model-level `max_events`; without either, every impulse
+  in the window is linked.
 
 - knots_l:
 
@@ -136,7 +146,10 @@ its axis dimensions.
 By default each predictor enters linearly as a convolution weight.
 Numeric `k_p` entries add smooth predictor marginals, and `k_t` adds a
 response-time marginal. Smooth non-lag marginals are centered, so a
-tensor term represents the interaction beyond its lower-order terms.
+tensor term represents the interaction beyond its lower-order terms, and
+the formula must include those terms: the same IRF with `k_t=NULL` for a
+response-time marginal, and the IRF without a smooth predictor, such as
+`irf(1)`, for that predictor. Preparation warns when one is missing.
 Linear predictors are centered at their training means by default; see
 `center` and the `center_predictors` argument of
 [`cdrgam()`](https://climblab.org/cdrgam/reference/cdrgam.md).

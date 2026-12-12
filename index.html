@@ -22,7 +22,7 @@
 
     <a class="navbar-brand me-2" href="index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.5.3</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -147,7 +147,7 @@
 <p>Install from the repository root:</p>
 <div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" tabindex="-1"></a><span class="ex">R</span> CMD INSTALL .</span></code></pre></div>
 <p>The package requires R, <code>Matrix</code>, <code>methods</code>, and <code>mgcv</code>. It compiles a small C extension for the optional Schur-complement factorization path.</p>
-<p>The fitting and prediction APIs are intended to run on Linux, macOS, and Windows. Platform-specific acceleration is optional. Parallel finite-gradient evaluation uses process forking where R supports it and runs serially on Windows. Automatic Hessian selection reads Linux cgroup and Slurm limits when available; elsewhere it chooses the lower-memory gradient calculation unless <code>options(cdrgam.memory_limit_bytes=...)</code> supplies a process limit. Threaded BLAS acceleration depends on the R distribution and is not required for correctness.</p>
+<p>The fitting and prediction APIs are intended to run on Linux, macOS, and Windows. Platform-specific acceleration is optional. Parallel finite-gradient evaluation uses process forking where R supports it and runs serially on Windows. Automatic Hessian selection reads Linux cgroup and Slurm limits when available; elsewhere it chooses the lower-memory gradient calculation unless <code>options(cdrgam.memory_limit_bytes=...)</code> supplies a process limit. Threaded BLAS acceleration depends on the R distribution and is not required for correctness. With the suggested torch package and a CUDA GPU, the exact outer Hessian of a sparse <code>gaulss</code> fit computes its traces on the GPU when they do not fit in memory as dense matrices; <code>options(cdrgam.device="cpu")</code> disables the GPU and <code>"cuda"</code> requires it.</p>
 </div>
 <div class="section level2">
 <h2 id="tests">Tests<a class="anchor" aria-label="anchor" href="#tests"></a>

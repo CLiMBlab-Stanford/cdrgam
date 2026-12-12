@@ -1,5 +1,231 @@
 # Changelog
 
+## cdrgam 0.6.0
+
+- The exact outer Hessian of a sparse `gaulss` fit computes its traces
+  on a CUDA GPU when the suggested torch package sees one and the traces
+  do not fit in memory as dense matrices. The option `cdrgam.device`
+  selects `"auto"` (the default), `"cpu"`, or `"cuda"`. At 7,002
+  coefficients the dense CPU traces took 93 s and the GPU traces about
+  450 s, so the GPU replaces only the slower blocked CPU path. The
+  Hessian records the seconds spent in each stage in
+  `outer_curvature$timings`.
+
+- [`irf()`](https://climblab.org/cdrgam/reference/irf.md),
+  [`prepare_cdrgam()`](https://climblab.org/cdrgam/reference/prepare_cdrgam.md)
+  and [`cdrgam()`](https://climblab.org/cdrgam/reference/cdrgam.md)
+  accept `max_events`, which links only the most recent impulses of each
+  response’s window, counting one at the response time. A model-level
+  value is inherited by every IRF, including the implicit `irf(1)`, and
+  prediction relinks new data with the stored cap. Without a cap, a
+  linear IRF sums every impulse in its window, so a series with many
+  impulses per window, such as fast self-paced reading, can receive
+  predictions far from its training range.
+
+- A sparse `gaulss` fit takes one Newton step with the exact outer
+  Hessian after the outer optimizer stops, halving it until the -2 LAML
+  criterion decreases and keeping it only then;
+  `outer_curvature$newton_polish` records the result. The relative stop
+  rule could end a fit in a flat valley, where a Newton step was
+  predicted to lower the criterion by 0.25.
+
+- [`fit_diagnostics()`](https://climblab.org/cdrgam/reference/fit_diagnostics.md)
+  reports `optimizer_stopped_short` from the predicted Newton decrease
+  only when it exceeds 0.1 and the optimizer’s relative stop tolerance
+  times the criterion. The fixed 0.1 was stricter than the stop rule for
+  criteria above 100,000 at the default tolerance.
+
+- Preparing a formula warns when a tensor IRF lacks a lower-order term
+  that its centering assumes. Smooth non-lag marginals are centered, so
+  a response-time marginal needs the same IRF with `k_t=NULL`, and a
+  smooth predictor marginal needs the IRF without that predictor, such
+  as `irf(1)`; without them the stationary response, or the part
+  constant in that predictor, is constrained to zero. A model-level
+  `k_t` with no stationary copies of its IRFs fitted only time-varying
+  deviations, and fitted its training data worse than the stationary
+  model.
+
+- Standard errors from
+  [`predict()`](https://rdrr.io/r/stats/predict.html) on a sparse
+  `gaulss` fit are solved in blocks of `se_chunk_size` rows (default
+  2,000). Before, all rows were solved at once, so a dense
+  coefficients-by-rows solution had to fit in memory; predicting a
+  24,542-coefficient fit on a validation set ran for 25 minutes and
+  exceeded 32 GB.
+  [`predict_components()`](https://climblab.org/cdrgam/reference/predict_components.md)
+  now derives the response-scale estimates and standard errors of a
+  sparse `gaulss` fit from the link scale, so it solves once rather than
+  twice.
+
+- [`effect_catalog()`](https://climblab.org/cdrgam/reference/effect_catalog.md)
+  lists the predictors of each term in a distributional fit. It listed
+  none, because these fits store no preparation specification, so effect
+  queries that set or referenced a predictor by name held it at its
+  training mean and plotted IRFs close to zero.
+
+- A sparse `gaulss` fit computes the exact outer Hessian of its -2 REML
+  criterion after the optimizer stops and stores it in
+  `fit$distributional$outer_curvature`.
+  [`fit_diagnostics()`](https://climblab.org/cdrgam/reference/fit_diagnostics.md)
+  now reports whether it is positive definite at the interior smoothing
+  parameters, the predicted decrease of a Newton step, and directions of
+  negative curvature, as for Gaussian sparse fits; these were missing
+  before. The `sparse_control` option `outer_hessian` (`"auto"`,
+  `"always"`, `"never"`) controls it; `"auto"` skips it when it would
+  need more than half of the available memory.
+
+- [`summary()`](https://rdrr.io/r/base/summary.html) of a sparse
+  distributional fit forms its dense covariance when about four p x p
+  matrices fit in half of the available memory. It refused above a fixed
+  2e8 elements (about 14,000 coefficients) whatever the memory, which
+  failed a 24,542-coefficient `gaulss` fit with 192 GB after it
+  converged. An explicit `cdrgam.max_vcov_elements` still sets the
+  limit.
+
+- When the observed penalized Hessian of a sparse `gaulss` fit cannot be
+  factored or gives no descent direction, the joint inner solver tries a
+  modified Newton step before falling back to Fisher scoring. The
+  observed scale and location-by-scale curvature is blended toward the
+  expected information, with weight 0.5, then 0.25. Large
+  smoothing-parameter steps in a full-size fit made the observed Hessian
+  indefinite for whole inner solves, which then ran 200 or more Fisher
+  iterations. A rejected Newton step’s log line records why the observed
+  step and each blended step were refused: not positive definite, a
+  non-finite step, or not a descent direction.
+
+- Adjusted p-values from
+  [`effect_inference()`](https://climblab.org/cdrgam/reference/effect_inference.md)
+  no longer fall to the unadjusted p-value when the statistic is beyond
+  every simulated maximum. The simulated tail area was zero there, so a
+  single-step max-modulus p-value below about `1 / draws` was reported
+  as the unadjusted one. With fewer than 10 simulated exceedances the
+  Bonferroni bound is used, and no adjusted p-value exceeds it.
+
+- The joint inner solver for sparse `gaulss` fits no longer stops trying
+  Newton steps after three consecutive rejections. Rejections are common
+  far from the optimum, so the old rule left cold or large-step solves
+  on Fisher scoring alone; the cold start of a full-size fit ran 600
+  iterations without converging. Newton steps now pause for 2, 4, 8,
+  then at most 16 Fisher iterations before the next attempt.
+
+- Checkpoints of sparse `gaulss` fits resume on another node. Their
+  model signature nests numeric summaries inside per-parameter lists,
+  which were compared exactly, so rounding differences from another CPU
+  or BLAS rejected the checkpoint as belonging to a different model.
+  Nested summaries now get the same relative tolerance as top-level
+  ones.
+
+- The solver line in summaries of sparse `gaulss` fits names the warm-up
+  that ran. It said “matrix-free stochastic warm-up” for every fit with
+  hybrid gradients, including those warmed up with extended
+  Fellner-Schall updates, the default since that warm-up was added.
+  Solver labels and the solver trace also describe the `"joint"` inner
+  algorithm as Fisher scoring with Newton steps, which it has used since
+  direct Newton steps were added.
+
+- Sparse `gaulss` fits cache their design when 1.25 times its projected
+  size fits in a quarter of available memory, instead of a tenth. On the
+  full Natural Stories training set (171 subjects, 386,249 responses), a
+  nonlinear, nonstationary location-scale model projected 17.5 GB
+  against 187 GB available and ran uncached, taking 60 seconds per
+  moments pass; a smaller cached model took 3 seconds.
+
+- Sparse `gaulss` fits with a cached design build each moment worker’s
+  row-range split once and keep it for later Newton iterations, compute
+  the moment gradients from that split, and form linear predictors in
+  one product. Previously every iteration cut its rows out of the cached
+  design, its column split, and its row groups again. On a 32-subject
+  Natural Stories location-scale model with by-subject IRFs, one moments
+  pass took 1.5 instead of 1.9 seconds and the fit 1,320 instead of
+  1,559 seconds, with the same criterion. The kept splits hold one more
+  copy of the cached design while workers are used.
+
+- Cached designs of sparse `gaulss` fits group the rows of their sparse
+  columns by column pattern and store each group’s columns as a dense
+  block, so weighted cross products multiply group by group with BLAS.
+  In grouped designs every row of one subject touches the same
+  by-subject IRF columns. Groups are used only when there are at most
+  one per 32 rows. On a 32-subject Natural Stories location-scale model
+  with by-subject IRFs (57 groups), one moments pass took 2.6 instead of
+  4.4 seconds and the fit 2,232 instead of 2,676 seconds, with the same
+  criterion. The design cache grew from 364 to 461 MB.
+
+- The extended Fellner-Schall warm-up of sparse `gaulss` fits computes
+  the traces of all penalty derivatives in one selected-inverse pass
+  instead of one penalty at a time. On a 32-subject Natural Stories
+  location-scale model with by-subject IRFs, each update’s ratios took
+  14 instead of 25 seconds and the warm-up 1,718 instead of 2,023
+  seconds, with the same criterion.
+
+- The exact REML score of sparse `gaulss` fits no longer forms one
+  likelihood Hessian direction matrix per smoothing parameter. Each
+  direction’s trace against the inverse penalized Hessian is a weighted
+  sum over rows of three per-row quadratic forms, computed once per
+  score from inverse columns on each row chunk’s support, so all
+  directions share one pass over the data. The selected-inverse pass
+  then covers only the penalty supports. On a 32-subject Natural Stories
+  location-scale model with by-subject IRFs (5,346 coefficients, 26
+  smoothing parameters, 4 cores), one exact score fell from about 94 to
+  29 seconds and the whole fit from 3,737 to 2,869 seconds, with the
+  same criterion and evaluation count. When the shared inverse columns
+  would exceed a quarter of available memory, the score uses the
+  direction matrices as before.
+
+- When the first inner solve of a sparse `gaulss` fit is rejected, the
+  outer optimizer no longer stops with “Initial trust-optimizer
+  objective is invalid”. It retries from the best earlier accepted
+  point, then from heavier smoothing (log smoothing parameters raised by
+  2, 4, and 8, capped at the upper bound), and reports each attempt in
+  the solver trace. If no start is accepted, the error lists the
+  rejection reason for every attempt.
+
+- The automatic inner algorithm for sparse `gaulss` fits is now
+  `"joint"`, which factors the full penalized Hessian, unless the
+  estimated Cholesky factor would need more than a quarter of the
+  available memory; then it is the matrix-free `"mixed"` algorithm. The
+  estimate comes from one symbolic factorization of the Hessian’s
+  sparsity pattern at setup and is reported in the solver trace.
+  Previously models with 256 or more coefficients always used `"mixed"`.
+  On Natural Stories subsets with by-subject IRFs, `"joint"` was about
+  1.1 times faster per inner solve at 1,458 coefficients and about 1.5
+  times faster at 5,346. Newton steps also reuse the previous factor’s
+  symbolic analysis, with a residual check that refactors when the
+  Hessian pattern changes.
+
+- Sparse distributional fits stop the outer smoothing-parameter
+  optimizer with the convergence test of mgcv’s outer Newton method: the
+  largest projected score is at most 5 \* `optimizer_relative_tolerance`
+  *\|criterion\| and the last accepted step changed the criterion by at
+  most `optimizer_relative_tolerance`* \|criterion\|. The new
+  `sparse_control$optimizer_relative_tolerance` defaults to mgcv’s
+  `conv.tol`, `1e-6`. The previous default was an absolute score
+  tolerance of `2e-3`, which on a criterion near 39,000 kept refining
+  for about 90 evaluations that changed the criterion by less than 0.2.
+  An eight-subject Natural Stories location-scale model now fits in 48
+  instead of 139 outer evaluations. Supplying
+  `optimizer_gradient_tolerance` restores an absolute test. Fits under
+  the new default select slightly different smoothing parameters, and
+  checkpoints written under the old default do not resume.
+
+- Sparse `gaulss` fits with fewer than 256 coefficients, which use the
+  `"joint"` inner algorithm, now take direct Newton steps on the
+  observed penalized Hessian, including the location-by-scale block,
+  after two Fisher-scoring steps. A Hessian that cannot be factored, or
+  a step that does not descend, falls back to Fisher scoring. On Natural
+  Stories subsets the mean inner solve fell from 20 to 4.6 iterations
+  (two subjects) and from 11.7 to 4.1 (32 subjects), with the same
+  fitted criterion.
+
+- Sparse `gaulss` fits form their weighted cross products with dense
+  BLAS products for design columns that most rows touch, such as
+  population IRF terms. This applies to the inner Fisher-scoring
+  moments, the final observed Hessian, and the Hessian derivatives in
+  the exact smoothing-parameter score. Fitted values are unchanged; on
+  Natural Stories subsets a two-subject model fits about 13 times faster
+  and a 32-subject model about 4 times faster. The design cache also
+  stores a dense copy of those columns, and its memory check counts that
+  copy.
+
 ## cdrgam 0.5.3
 
 - Printed summaries list why each untested smooth term was not tested,

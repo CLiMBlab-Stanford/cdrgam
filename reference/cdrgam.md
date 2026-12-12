@@ -35,6 +35,7 @@ cdrgam(
   impulses,
   responses,
   window = NULL,
+  max_events = NULL,
   knots_l = NULL,
   k_l = NULL,
   k_t = NULL,
@@ -107,10 +108,11 @@ cdrgam(
   Gaussian location–scale LAML), and `"sparse"` uses streamed sparse
   Gaussian, supported generalized, or joint Gaussian location–scale
   optimization. Under REML, the distributional sparse solver ends with
-  exact outer scores; large systems use matrix-free stochastic scores
-  for a warm-up by default, then use safeguarded trust-region BFGS for
-  exact refinement. Distributional QNCV uses exact gradients throughout.
-  Select the Gaussian trust-region optimizer with
+  exact outer scores. Large systems first update the smoothing
+  parameters with an extended Fellner-Schall warm-up by default;
+  safeguarded trust-region BFGS then refines them with exact scores.
+  Distributional QNCV uses exact gradients throughout. Select the
+  Gaussian trust-region optimizer with
   `sparse_control=list(gradient="exact", outer_optimizer="bfgs_trust")`.
 
 - checkpoint:
@@ -167,21 +169,28 @@ cdrgam(
   the converged PIRLS equations. The remaining controls below apply to
   Gaussian sparse fits. The distributional sparse solver accepts
   `crossprod_chunk_size`, `supernodal`, `optimizer_maxit`,
-  `optimizer_gradient_tolerance`, `optimizer_trust_radius`,
-  `inner_tolerance`, `inner_relative_tolerance`, `inner_maxit`,
-  `inner_algorithm`, `inner_schur_rank`, `cores`, `gradient`,
-  `gradient_probes`, `gradient_workers`, `score_batch_size`, and
-  `qncv_batch_size`. Its `gradient` may be `"auto"` (the default),
-  `"exact"`, or `"hybrid"`. Automatic selection uses exact scores for
-  small joint systems and a deterministic matrix-free stochastic warm-up
-  followed by exact-score refinement for large systems. QNCV resolves
-  `"auto"` to `"exact"` and rejects `"hybrid"` because its analytic
-  score is evaluated in streamed response batches.
-  `inner_relative_tolerance` defaults to `1e-8` and accepts a
-  conditional solve when both the actual and locally predicted objective
-  reductions, divided by one plus the objective magnitude, fall below
-  that threshold. This complements the absolute penalized-score
-  `inner_tolerance` for large coefficient systems.
+  `optimizer_relative_tolerance`, `optimizer_gradient_tolerance`,
+  `optimizer_trust_radius`, `inner_tolerance`,
+  `inner_relative_tolerance`, `inner_maxit`, `inner_algorithm`,
+  `inner_schur_rank`, `cores`, `gradient`, `gradient_probes`,
+  `gradient_workers`, `score_batch_size`, and `qncv_batch_size`. Its
+  outer optimizer applies the convergence test of mgcv's outer Newton
+  method: the largest projected score is at most 5 \*
+  `optimizer_relative_tolerance` \* \|criterion\| and the last accepted
+  step changed the criterion by at most `optimizer_relative_tolerance`
+  \* \|criterion\|. `optimizer_relative_tolerance` defaults to mgcv's
+  `conv.tol`, `1e-6`. Supplying `optimizer_gradient_tolerance` replaces
+  this test with an absolute bound on the largest projected score. Its
+  `gradient` may be `"auto"` (the default), `"exact"`, or `"hybrid"`.
+  Automatic selection uses exact scores for small joint systems and a
+  deterministic matrix-free stochastic warm-up followed by exact-score
+  refinement for large systems. QNCV resolves `"auto"` to `"exact"` and
+  rejects `"hybrid"` because its analytic score is evaluated in streamed
+  response batches. `inner_relative_tolerance` defaults to `1e-8` and
+  accepts a conditional solve when both the actual and locally predicted
+  objective reductions, divided by one plus the objective magnitude,
+  fall below that threshold. This complements the absolute
+  penalized-score `inner_tolerance` for large coefficient systems.
   `inner_algorithm="schur"` enables the experimental matrix-free Schur
   solver. It eliminates the larger location or scale coefficient block,
   preconditions the reduced system with the remaining sparse block
@@ -240,41 +249,54 @@ cdrgam(
   phase solves each inner fit to `exact_inner_relative_tolerance`
   (default the tighter of `1e-11` and `inner_relative_tolerance`), so
   that criterion noise from the inner fit stays below the trust-region
-  improvements; `"auto"` compares predicted exact-score time and memory
-  with the cost of finite differences after the first objective
-  factorization; `gradient_workers` optionally overrides the
-  automatically selected number of central finite-difference worker
-  processes. The resolved value is capped by `cores` and the number of
-  directions and falls back to one on Windows; `finite_difference_step`
-  defaults to `1e-3`; sparse `"GCV.Cp"` uses the same cost-aware choice
-  between exact and finite gradients. For Gaussian GCV, `"auto"` uses
-  safeguarded Newton when the exact gradient fits the memory budget and
-  there are at most six smoothing parameters, and L-BFGS-B otherwise.
-  The `cdrgam.gcv_newton_max_parameters` option changes that threshold;
-  `outer_optimizer` may be `"auto"` (the default), `"lbfgsb"`,
-  `"bfgs_trust"`, or `"newton"`; `"bfgs_trust"` applies to REML and
-  `"newton"` applies to Gaussian GCV. Explicitly requesting either
-  curvature optimizer with `gradient="auto"` forces an exact gradient;
-  `optimizer_maxit` defaults to an initial budget of `200`; when that
-  default is exhausted, analytic curvature recovery may add up to two
-  more 200-iteration blocks, while an explicitly supplied value is a
-  hard limit; `hessian` selects the post-fit outer-Hessian calculation:
-  `"auto"` (the default) uses the analytic Hessian when its estimated
-  peak memory fits a conservative fraction of the process's available
-  memory and otherwise uses `"gradient"`; `"gradient"` differences the
-  exact REML score; `"analytic"` differentiates the Gaussian REML
-  criterion using the fitted factor and a selected inverse, `"profiled"`
-  retains the slower reference calculation that differences the profiled
-  scalar criterion, `"optimhess"` directly differences the criterion,
-  `"defer"` retains the sparse workspace and computes the gradient-based
-  Hessian on the first unconditional-inference request, and `"none"`
-  skips smoothing-parameter uncertainty; the automatic memory check
-  honors the effective Linux cgroup or SLURM allocation when available.
-  On other systems, automatic selection uses the gradient Hessian when
-  available memory cannot be determined; `cdrgam.memory_limit_bytes` can
-  provide an explicit process limit; sparse Gaussian `"GCV.Cp"` uses a
-  post-fit Hessian as a local stability diagnostic. It differentiates
-  the exact sparse gradient when that gradient fits memory, otherwise it
+  improvements; after the optimizer stops, `outer_hessian` controls the
+  exact outer Hessian of the criterion, which fills the curvature fields
+  of
+  [`fit_diagnostics()`](https://climblab.org/cdrgam/reference/fit_diagnostics.md):
+  `"auto"` (the default) computes it when its dense inverse and trace
+  blocks fit in half of the available memory, `"always"` computes it
+  regardless, and `"never"` skips it. At 24,542 coefficients and 54
+  smoothing parameters it takes several hours on the CPU. When its
+  traces do not fit in memory as dense matrices, the Hessian uses a CUDA
+  GPU if the suggested torch package sees one, unless
+  `options(cdrgam.device="cpu")` is set; `"cuda"` requires the GPU and
+  `"auto"` is the default. One Newton step with this Hessian follows,
+  kept only when it lowers the criterion; `"auto"` compares predicted
+  exact-score time and memory with the cost of finite differences after
+  the first objective factorization; `gradient_workers` optionally
+  overrides the automatically selected number of central
+  finite-difference worker processes. The resolved value is capped by
+  `cores` and the number of directions and falls back to one on Windows;
+  `finite_difference_step` defaults to `1e-3`; sparse `"GCV.Cp"` uses
+  the same cost-aware choice between exact and finite gradients. For
+  Gaussian GCV, `"auto"` uses safeguarded Newton when the exact gradient
+  fits the memory budget and there are at most six smoothing parameters,
+  and L-BFGS-B otherwise. The `cdrgam.gcv_newton_max_parameters` option
+  changes that threshold; `outer_optimizer` may be `"auto"` (the
+  default), `"lbfgsb"`, `"bfgs_trust"`, or `"newton"`; `"bfgs_trust"`
+  applies to REML and `"newton"` applies to Gaussian GCV. Explicitly
+  requesting either curvature optimizer with `gradient="auto"` forces an
+  exact gradient; `optimizer_maxit` defaults to an initial budget of
+  `200`; when that default is exhausted, analytic curvature recovery may
+  add up to two more 200-iteration blocks, while an explicitly supplied
+  value is a hard limit; `hessian` selects the post-fit outer-Hessian
+  calculation: `"auto"` (the default) uses the analytic Hessian when its
+  estimated peak memory fits a conservative fraction of the process's
+  available memory and otherwise uses `"gradient"`; `"gradient"`
+  differences the exact REML score; `"analytic"` differentiates the
+  Gaussian REML criterion using the fitted factor and a selected
+  inverse, `"profiled"` retains the slower reference calculation that
+  differences the profiled scalar criterion, `"optimhess"` directly
+  differences the criterion, `"defer"` retains the sparse workspace and
+  computes the gradient-based Hessian on the first
+  unconditional-inference request, and `"none"` skips
+  smoothing-parameter uncertainty; the automatic memory check honors the
+  effective Linux cgroup or SLURM allocation when available. On other
+  systems, automatic selection uses the gradient Hessian when available
+  memory cannot be determined; `cdrgam.memory_limit_bytes` can provide
+  an explicit process limit; sparse Gaussian `"GCV.Cp"` uses a post-fit
+  Hessian as a local stability diagnostic. It differentiates the exact
+  sparse gradient when that gradient fits memory, otherwise it
   differences the scalar criterion. GCV curvature is not reported as
   smoothing-parameter covariance; `hessian_step` controls the
   finite-difference step and defaults to `1e-2`; `supernodal` optionally
@@ -416,7 +438,14 @@ cdrgam(
   [`irf()`](https://climblab.org/cdrgam/reference/irf.md) term that does
   not define its own `window`. `NULL` retains the term-level default
   `c(0, Inf)`. Every impulse in the applicable series and window is
-  included in the response-level design.
+  included in the response-level design unless `max_events` caps it.
+
+- max_events:
+
+  Optional model-level default for the
+  [`irf()`](https://climblab.org/cdrgam/reference/irf.md) history cap:
+  the most recent impulses linked to each response. Term-level
+  `max_events` takes precedence.
 
 - knots_l:
 

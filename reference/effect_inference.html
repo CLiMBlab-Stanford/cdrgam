@@ -19,7 +19,7 @@ right variance."></head><body>
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.5.3</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -41,7 +41,7 @@ right variance."></head><body>
   <main id="main" class="col-md-9"><div class="page-header">
 
       <h1>Inference for summary statistics of fitted effects</h1>
-      <small class="dont-index">Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/main/R/effect-inference.R" class="external-link"><code>R/effect-inference.R</code></a></small>
+      <small class="dont-index">Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/R/effect-inference.R" class="external-link"><code>R/effect-inference.R</code></a></small>
       <div class="d-none name"><code>effect_inference.Rd</code></div>
     </div>
 
@@ -180,7 +180,10 @@ call. They use the maximum over estimands of the standardized absolute
 deviation, from Gaussian draws with the estimand correlation for Wald and
 delta inference, or from the coefficient draws for simulation. The
 adjusted p-values are single-step max-modulus p-values, estimated from
-those draws and never below the unadjusted p-value.</p>
+those draws and never below the unadjusted p-value. A value the draws
+cannot resolve, because fewer than 10 simulated maxima reach the
+statistic, is replaced by the Bonferroni bound, which is conservative.
+No adjusted p-value exceeds that bound.</p>
     </div>
     <div class="section level2">
     <h2 id="see-also">See also<a class="anchor" aria-label="anchor" href="#see-also"></a></h2>

@@ -17,7 +17,7 @@ levels produce a warning and contribute zero deviation."></head><body>
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.5.3</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -39,7 +39,7 @@ levels produce a warning and contribute zero deviation."></head><body>
   <main id="main" class="col-md-9"><div class="page-header">
 
       <h1>Predict from a fitted CDR-GAM</h1>
-      <small class="dont-index">Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/main/R/block.R" class="external-link"><code>R/block.R</code></a>, <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/main/R/compressed.R" class="external-link"><code>R/compressed.R</code></a>, <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/main/R/distributional-block.R" class="external-link"><code>R/distributional-block.R</code></a>, and 2 more</small>
+      <small class="dont-index">Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/R/block.R" class="external-link"><code>R/block.R</code></a>, <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/R/compressed.R" class="external-link"><code>R/compressed.R</code></a>, <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/R/distributional-block.R" class="external-link"><code>R/distributional-block.R</code></a>, and 2 more</small>
       <div class="d-none name"><code>predict.cdrgam.Rd</code></div>
     </div>
 
@@ -79,6 +79,7 @@ levels produce a warning and contribute zero deviation.</p>
 <span>  se.fit <span class="op">=</span> <span class="cn">FALSE</span>,</span>
 <span>  chunk_size <span class="op">=</span> <span class="fl">10000</span>,</span>
 <span>  unconditional <span class="op">=</span> <span class="cn">FALSE</span>,</span>
+<span>  se_chunk_size <span class="op">=</span> <span class="fl">2000L</span>,</span>
 <span>  <span class="va">...</span></span>
 <span><span class="op">)</span></span>
 <span></span>
@@ -121,6 +122,12 @@ distribution parameter.</p></dd>
 <dt id="arg-unconditional">unconditional<a class="anchor" aria-label="anchor" href="#arg-unconditional"></a></dt>
 <dd><p>Use the covariance corrected for smoothing-parameter
 uncertainty. Distributional fits do not provide it and stop.</p></dd>
+
+
+<dt id="arg-se-chunk-size">se_chunk_size<a class="anchor" aria-label="anchor" href="#arg-se-chunk-size"></a></dt>
+<dd><p>Rows whose standard errors a sparse distributional fit
+solves together. Each block holds a dense solution with one column per
+row and one row per coefficient.</p></dd>
 
 </dl></div>
     <div class="section level2">

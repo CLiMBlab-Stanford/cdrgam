@@ -13,6 +13,7 @@ prepare_cdrgam(
   impulses,
   responses,
   window = NULL,
+  max_events = NULL,
   knots_l = NULL,
   k_l = NULL,
   k_t = NULL,
@@ -57,7 +58,14 @@ prepare_cdrgam(
   [`irf()`](https://climblab.org/cdrgam/reference/irf.md) term that does
   not define its own `window`. `NULL` retains the term-level default
   `c(0, Inf)`. Every impulse in the applicable series and window is
-  included in the response-level design.
+  included in the response-level design unless `max_events` caps it.
+
+- max_events:
+
+  Optional model-level default for the
+  [`irf()`](https://climblab.org/cdrgam/reference/irf.md) history cap:
+  the most recent impulses linked to each response. Term-level
+  `max_events` takes precedence.
 
 - knots_l:
 

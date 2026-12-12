@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.5.3</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.0</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -29,7 +29,7 @@
   <main id="main" class="col-md-9"><div class="page-header">
 
       <h1>Report standardized fit convergence diagnostics</h1>
-      <small class="dont-index">Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/main/R/diagnostics.R" class="external-link"><code>R/diagnostics.R</code></a></small>
+      <small class="dont-index">Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/R/diagnostics.R" class="external-link"><code>R/diagnostics.R</code></a></small>
       <div class="d-none name"><code>fit_diagnostics.Rd</code></div>
     </div>
 
@@ -66,7 +66,11 @@ reported optimum is not one: either a negative-curvature direction of the
 interior Hessian lies along a single smoothing parameter (listed in
 <code>hessian_negative_directions</code>), or, when the analytic Hessian was
 computed, a Newton step would still lower the -2 REML criterion by more
-than 0.1 (<code>predicted_decrease</code>). Negative curvature that mixes several
+than 0.1, or than the optimizer's relative tolerance times the
+criterion when the fit records a larger one (<code>predicted_decrease</code>).
+A sparse location-scale fit takes one Newton step with that Hessian
+before reporting, keeps it only when the criterion decreases, and
+records the result in <code>outer_curvature$newton_polish</code>. Negative curvature that mixes several
 smoothing parameters is reported as <code>indefinite_outer_hessian</code>. Such a
 fit also reports <code>newton_step_max</code>, the largest coordinate of that Newton
 step on the log smoothing-parameter scale, and

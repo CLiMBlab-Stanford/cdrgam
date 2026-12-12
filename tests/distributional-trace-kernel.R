@@ -138,11 +138,14 @@ if (cache$enabled) {
             close(two$gradients, streamed$gradients),
             length(ls(cache$assemblies$location$split_store)) == 2L
         )
-        three <- moments(cache$assemblies, 3L)
-        stopifnot(
-            close(three$information, streamed$information),
-            length(ls(cache$assemblies$location$split_store)) == 3L
-        )
+        # R CMD check allows two processes when _R_CHECK_LIMIT_CORES_ is set.
+        if (!nzchar(Sys.getenv('_R_CHECK_LIMIT_CORES_'))) {
+            three <- moments(cache$assemblies, 3L)
+            stopifnot(
+                close(three$information, streamed$information),
+                length(ls(cache$assemblies$location$split_store)) == 3L
+            )
+        }
     }
 }
 cat('gaulss trace kernel checks passed\n')

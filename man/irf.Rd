@@ -8,6 +8,7 @@ irf(
   predictor,
   ...,
   window = NULL,
+  max_events = NULL,
   knots_l = NULL,
   k_l = 10,
   k_t = NULL,
@@ -37,6 +38,13 @@ response time minus impulse time. Negative lags include impulses after the
 response time. \code{NULL} inherits the model-level \code{window}; without either,
 the default is \code{c(0, Inf)}. The minimum must be finite; the maximum may be
 infinite.}
+
+\item{max_events}{Optional maximum number of impulses in each response's
+history. When more impulses of a series fall in \code{window}, only the
+\code{max_events} with the latest impulse times are linked, so with a minimum
+lag of 0 the count includes an impulse at the response time. \code{NULL}, the
+default, inherits the model-level \code{max_events}; without either, every
+impulse in the window is linked.}
 
 \item{knots_l}{Optional strictly increasing lag-basis construction points in
 the original lag units. Supply exactly \code{k_l} values spanning the linked
@@ -108,7 +116,10 @@ only as a top-level additive term.
 By default each predictor enters linearly as a convolution weight. Numeric
 \code{k_p} entries add smooth predictor marginals, and \code{k_t} adds a
 response-time marginal. Smooth non-lag marginals are centered, so a tensor
-term represents the interaction beyond its lower-order terms. Linear
+term represents the interaction beyond its lower-order terms, and the
+formula must include those terms: the same IRF with \code{k_t=NULL} for a
+response-time marginal, and the IRF without a smooth predictor, such as
+\code{irf(1)}, for that predictor. Preparation warns when one is missing. Linear
 predictors are centered at their training means by default; see \code{center}
 and the \code{center_predictors} argument of \code{\link[=cdrgam]{cdrgam()}}.
 

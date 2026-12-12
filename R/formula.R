@@ -10,7 +10,10 @@
 #' By default each predictor enters linearly as a convolution weight. Numeric
 #' `k_p` entries add smooth predictor marginals, and `k_t` adds a
 #' response-time marginal. Smooth non-lag marginals are centered, so a tensor
-#' term represents the interaction beyond its lower-order terms. Linear
+#' term represents the interaction beyond its lower-order terms, and the
+#' formula must include those terms: the same IRF with `k_t=NULL` for a
+#' response-time marginal, and the IRF without a smooth predictor, such as
+#' `irf(1)`, for that predictor. Preparation warns when one is missing. Linear
 #' predictors are centered at their training means by default; see `center`
 #' and the `center_predictors` argument of [cdrgam()].
 #'
@@ -40,6 +43,12 @@
 #'   response time. `NULL` inherits the model-level `window`; without either,
 #'   the default is `c(0, Inf)`. The minimum must be finite; the maximum may be
 #'   infinite.
+#' @param max_events Optional maximum number of impulses in each response's
+#'   history. When more impulses of a series fall in `window`, only the
+#'   `max_events` with the latest impulse times are linked, so with a minimum
+#'   lag of 0 the count includes an impulse at the response time. `NULL`, the
+#'   default, inherits the model-level `max_events`; without either, every
+#'   impulse in the window is linked.
 #' @param knots_l Optional strictly increasing lag-basis construction points in
 #'   the original lag units. Supply exactly `k_l` values spanning the linked
 #'   training lags. This control is unavailable for `bs_l="ps"`, whose knot
@@ -90,6 +99,7 @@ irf <- function(
         predictor,
         ...,
         window=NULL,
+        max_events=NULL,
         knots_l=NULL,
         k_l=10,
         k_t=NULL,
@@ -161,6 +171,12 @@ irf <- function(
         value
     }
     window <- validate_window(window)
+    if (!is.null(max_events) && (!is.numeric(max_events) ||
+            length(max_events) != 1L || !is.finite(max_events) ||
+            max_events < 1 || max_events != round(max_events))) {
+        stop('max_events must be NULL or one positive integer')
+    }
+    if (!is.null(max_events)) max_events <- as.integer(max_events)
     by_name <- symbol_name(by_expr, 'by')
     group_name <- symbol_name(group_expr, 'group')
     if (is.null(group_name) && !identical(group_penalty, 're')) {
@@ -297,6 +313,7 @@ irf <- function(
             predictors[[1L]] else paste(predictors, collapse=':'),
         constant=constant,
         window=window,
+        max_events=max_events,
         knots_l=knots_l,
         k_l=k_l,
         k_t=k_t,
@@ -332,6 +349,9 @@ irf <- function(
     arguments <- c(
         predictors,
         paste0('window=', format_vector(spec$window)),
+        if (!is.null(spec$max_events)) {
+            paste0('max_events=', spec$max_events)
+        },
         paste0('knots_l=', if (is.null(spec$knots_l)) 'NULL' else
             format_vector(spec$knots_l)),
         paste0('k_l=', spec$k_l),
@@ -464,7 +484,7 @@ irf <- function(
             rate_spec <- evaluate_irf(
                 rate_call,
                 irf_defaults[intersect(
-                    names(irf_defaults), c('knots_l', 'k_l', 'bs_l')
+                    names(irf_defaults), c('knots_l', 'k_l', 'bs_l', 'max_events')
                 )]
             )
         } else {
@@ -473,7 +493,7 @@ irf <- function(
                 window=if (is.null(inherited_window)) c(0, Inf) else
                     inherited_window
             ), irf_defaults[intersect(
-                names(irf_defaults), c('knots_l', 'k_l', 'bs_l')
+                names(irf_defaults), c('knots_l', 'k_l', 'bs_l', 'max_events')
             )])
         }
         rate_spec$implicit <- TRUE
@@ -483,6 +503,7 @@ irf <- function(
         if (is.null(spec$implicit)) spec$implicit <- FALSE
         spec
     })
+    .cdr_warn_irf_hierarchy(specs)
     ordinary_indices <- setdiff(seq_along(labels), included_terms)
     ordinary_formula <- if (!length(ordinary_indices)) {
         response_text <- paste(deparse(formula[[2L]]), collapse='')
@@ -530,7 +551,8 @@ irf <- function(
         series,
         impulse_time,
         response_time,
-        window
+        window,
+        max_events=NULL
 ) {
     impulse_keys <- .stream_keys(impulses, series)
     response_keys <- .stream_keys(responses, series)
@@ -560,6 +582,9 @@ irf <- function(
         upper <- response_times[response_rows] - window[[1L]]
         starts <- findInterval(lower, times, left.open=TRUE) + 1L
         ends <- findInterval(upper, times)
+        if (!is.null(max_events)) {
+            starts <- pmax.int(starts, ends - max_events + 1L)
+        }
         counts[response_rows] <- pmax.int(0L, ends - starts + 1L)
         group_cache[[key]] <- list(
             response_rows=response_rows,
@@ -1409,7 +1434,10 @@ irf <- function(
 #' @param window Default inclusive lag window inherited by every [irf()] term
 #'   that does not define its own `window`. `NULL` retains the term-level
 #'   default `c(0, Inf)`. Every impulse in the applicable series and window is
-#'   included in the response-level design.
+#'   included in the response-level design unless `max_events` caps it.
+#' @param max_events Optional model-level default for the [irf()] history cap:
+#'   the most recent impulses linked to each response. Term-level
+#'   `max_events` takes precedence.
 #' @param knots_l Optional model-level default for [irf()] lag-basis
 #'   construction points. Term-level `knots_l`, including `NULL`, takes
 #'   precedence.
@@ -1460,6 +1488,7 @@ prepare_cdrgam <- function(
         impulses,
         responses,
         window=NULL,
+        max_events=NULL,
         knots_l=NULL,
         k_l=NULL,
         k_t=NULL,
@@ -1492,6 +1521,7 @@ prepare_cdrgam <- function(
             quiet=quiet,
             drop.unused.levels=drop.unused.levels
         )
+        if (!missing(max_events)) arguments['max_events'] <- list(max_events)
         if (!missing(knots_l)) arguments['knots_l'] <- list(knots_l)
         if (!missing(k_l)) arguments['k_l'] <- list(k_l)
         if (!missing(k_t)) arguments['k_t'] <- list(k_t)
@@ -1518,6 +1548,7 @@ prepare_cdrgam <- function(
         responses <- droplevels(responses)
     }
     irf_defaults <- list()
+    if (!missing(max_events)) irf_defaults['max_events'] <- list(max_events)
     if (!missing(knots_l)) irf_defaults['knots_l'] <- list(knots_l)
     if (!missing(k_l)) irf_defaults['k_l'] <- list(k_l)
     if (!missing(k_t)) irf_defaults['k_t'] <- list(k_t)
@@ -1612,7 +1643,8 @@ prepare_cdrgam <- function(
             series,
             impulse_time,
             response_time,
-            spec$window
+            spec$window,
+            spec$max_events
         )
         model_links <- links
         model_links$delay <- links$delay / scaling$time_divisor
@@ -2153,9 +2185,9 @@ prepare_cdrgam <- function(
 #'   joint Gaussian location--scale LAML), and `"sparse"` uses streamed sparse
 #'   Gaussian, supported generalized, or joint Gaussian location--scale
 #'   optimization. Under REML, the distributional sparse solver ends with exact
-#'   outer scores; large systems use matrix-free stochastic scores for a
-#'   warm-up by default, then use safeguarded trust-region BFGS for exact
-#'   refinement. Distributional QNCV uses exact gradients throughout.
+#'   outer scores. Large systems first update the smoothing parameters with
+#'   an extended Fellner-Schall warm-up by default; safeguarded trust-region
+#'   BFGS then refines them with exact scores. Distributional QNCV uses exact gradients throughout.
 #'   Select the Gaussian trust-region optimizer with
 #'   `sparse_control=list(gradient="exact", outer_optimizer="bfgs_trust")`.
 #' @param checkpoint Optional checkpoint path for a custom backend. Checkpoints
@@ -2204,12 +2236,20 @@ prepare_cdrgam <- function(
 #'   equations. The
 #'   remaining controls below apply to Gaussian sparse fits. The distributional
 #'   sparse solver accepts `crossprod_chunk_size`, `supernodal`,
-#'   `optimizer_maxit`, `optimizer_gradient_tolerance`,
-#'   `optimizer_trust_radius`, `inner_tolerance`,
+#'   `optimizer_maxit`, `optimizer_relative_tolerance`,
+#'   `optimizer_gradient_tolerance`, `optimizer_trust_radius`,
+#'   `inner_tolerance`,
 #'   `inner_relative_tolerance`, `inner_maxit`, `inner_algorithm`,
 #'   `inner_schur_rank`, `cores`,
 #'   `gradient`, `gradient_probes`,
-#'   `gradient_workers`, `score_batch_size`, and `qncv_batch_size`. Its
+#'   `gradient_workers`, `score_batch_size`, and `qncv_batch_size`. Its outer
+#'   optimizer applies the convergence test of mgcv's outer Newton method:
+#'   the largest projected score is at most 5 *
+#'   `optimizer_relative_tolerance` * |criterion| and the last accepted step
+#'   changed the criterion by at most `optimizer_relative_tolerance` *
+#'   |criterion|. `optimizer_relative_tolerance` defaults to mgcv's
+#'   `conv.tol`, `1e-6`. Supplying `optimizer_gradient_tolerance` replaces
+#'   this test with an absolute bound on the largest projected score. Its
 #'   `gradient` may be
 #'   `"auto"` (the default), `"exact"`, or `"hybrid"`. Automatic selection
 #'   uses exact scores for small joint systems and a deterministic matrix-free
@@ -2280,7 +2320,18 @@ prepare_cdrgam <- function(
 #'   would be selected and no warm start otherwise. The exact phase solves
 #'   each inner fit to `exact_inner_relative_tolerance` (default the tighter
 #'   of `1e-11` and `inner_relative_tolerance`), so that criterion noise from
-#'   the inner fit stays below the trust-region improvements;
+#'   the inner fit stays below the trust-region improvements; after the
+#'   optimizer stops, `outer_hessian` controls the exact outer Hessian of
+#'   the criterion, which fills the curvature fields of [fit_diagnostics()]:
+#'   `"auto"` (the default) computes it when its dense inverse and trace
+#'   blocks fit in half of the available memory, `"always"` computes it
+#'   regardless, and `"never"` skips it. At 24,542 coefficients and 54
+#'   smoothing parameters it takes several hours on the CPU. When its traces
+#'   do not fit in memory as dense matrices, the Hessian uses a CUDA GPU if
+#'   the suggested torch package sees one, unless
+#'   `options(cdrgam.device="cpu")` is set; `"cuda"` requires the GPU and
+#'   `"auto"` is the default. One Newton step with this Hessian follows,
+#'   kept only when it lowers the criterion;
 #'   `"auto"` compares predicted exact-score time and memory with the cost of
 #'   finite differences after the first objective factorization;
 #'   `gradient_workers` optionally overrides the automatically selected number
@@ -2415,6 +2466,7 @@ cdrgam <- function(
         impulses,
         responses,
         window=NULL,
+        max_events=NULL,
         knots_l=NULL,
         k_l=NULL,
         k_t=NULL,
@@ -2467,6 +2519,7 @@ cdrgam <- function(
         drop.unused.levels=drop.unused.levels
     )
     if (!missing(k_l)) preparation['k_l'] <- list(k_l)
+    if (!missing(max_events)) preparation['max_events'] <- list(max_events)
     if (!missing(knots_l)) preparation['knots_l'] <- list(knots_l)
     if (!missing(k_t)) preparation['k_t'] <- list(k_t)
     if (!missing(k_p)) preparation['k_p'] <- list(k_p)
@@ -2541,4 +2594,80 @@ formula.cdrgam <- function(
         x$cdrgam$formula[[type]]
     }
     if (is.null(value)) x$cdrgam$formula$user else value
+}
+
+# Smooth non-lag marginals are centered, so a tensor IRF holds only the
+# interaction beyond its lower-order terms: centering over response time
+# removes its stationary part, and centering over a smooth predictor removes
+# the part constant in that predictor. Each such margin therefore needs a
+# term without it, with the same remaining axes, group, and by variable.
+# Warns for every margin whose lower-order term is absent.
+.cdr_warn_irf_hierarchy <- function(specs) {
+    signature <- function(predictors, smooth, time, group, by) {
+        order <- order(predictors)
+        paste(
+            paste0(predictors[order], ifelse(smooth[order], '~s', ''),
+                collapse=','),
+            if (time) 'time' else '',
+            if (is.null(group)) '' else group,
+            if (is.null(by)) '' else by,
+            sep='|'
+        )
+    }
+    smooth_flags <- function(spec) {
+        if (isTRUE(spec$constant) || !length(spec$predictors)) return(logical())
+        flags <- !vapply(spec$k_p, is.null, logical(1))
+        if (length(flags) != length(spec$predictors)) {
+            flags <- rep_len(flags, length(spec$predictors))
+        }
+        flags
+    }
+    predictors_of <- function(spec) {
+        if (isTRUE(spec$constant)) character() else as.character(spec$predictors)
+    }
+    present <- vapply(specs, function(spec) signature(
+        predictors_of(spec), smooth_flags(spec), !is.null(spec$k_t),
+        spec$group, spec$by
+    ), character(1))
+    label <- function(spec) {
+        text <- if (isTRUE(spec$constant)) '1' else
+            paste(spec$predictor, collapse=':')
+        extras <- c(
+            if (!is.null(spec$k_t)) 'time',
+            if (!is.null(spec$group)) paste0('group=', spec$group),
+            if (!is.null(spec$by)) paste0('by=', spec$by)
+        )
+        paste0('irf(', text, if (length(extras)) paste0('; ',
+            paste(extras, collapse=', ')), ')')
+    }
+    messages <- character()
+    for (spec in specs) {
+        predictors <- predictors_of(spec)
+        smooth <- smooth_flags(spec)
+        time <- !is.null(spec$k_t)
+        if (time && !(signature(predictors, smooth, FALSE, spec$group,
+                spec$by) %in% present)) {
+            messages <- c(messages, paste0(
+                label(spec), ' is centered over response time, but the ',
+                'formula has no stationary version of it, so its stationary ',
+                'response is constrained to zero; add the term with k_t=NULL'
+            ))
+        }
+        for (index in which(smooth)) {
+            if (!(signature(predictors[-index], smooth[-index], time,
+                    spec$group, spec$by) %in% present)) {
+                lower <- if (length(predictors) > 1L) paste0(
+                    'the term without ', predictors[[index]]
+                ) else 'the matching irf(1)'
+                messages <- c(messages, paste0(
+                    label(spec), ' is centered over ', predictors[[index]],
+                    ', but the formula lacks ', lower, ', so the part of its ',
+                    'response that is constant in ', predictors[[index]],
+                    ' is constrained to zero'
+                ))
+            }
+        }
+    }
+    for (message in unique(messages)) warning(message, call.=FALSE)
+    invisible(messages)
 }

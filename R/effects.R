@@ -178,7 +178,16 @@ effect_catalog <- function(object, impulses=NULL, responses=NULL) {
             group=if (is.null(info$group)) NA_character_ else info$group,
             stringsAsFactors=FALSE
         )
-        row$predictors <- I(list(.cdr_effect_spec_predictors(specification)))
+        # A distributional fit stores no preparation specification, so its
+        # predictors come from the term's predictor axes and linear predictors.
+        predictors <- if (is.null(specification)) {
+            unique(c(
+                as.character(info$linear_predictors),
+                vapply(Filter(function(axis) identical(axis$role, 'predictor'),
+                    axes), `[[`, character(1), 'variable')
+            ))
+        } else .cdr_effect_spec_predictors(specification)
+        row$predictors <- I(list(predictors))
         row$axes <- I(list(axis_names))
         row$axis_summaries <- I(list(summaries))
         row$centers <- I(list(if (is.null(info$linear_predictor_centers)) {

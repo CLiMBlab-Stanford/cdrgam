@@ -1514,6 +1514,11 @@
 .cdrgam_sparse_linear_predictor <- function(
         assembly, coefficients, offset, chunk_size
 ) {
+    # A cached design multiplies in one product instead of being cut into
+    # row chunks, which costs more than the product itself.
+    if (!is.null(assembly$cached_design)) {
+        return(as.numeric(offset + assembly$cached_design %*% coefficients))
+    }
     output <- numeric(assembly$observation_count)
     for (start in seq.int(
             1L, assembly$observation_count,

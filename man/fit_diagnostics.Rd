@@ -24,7 +24,11 @@ reported optimum is not one: either a negative-curvature direction of the
 interior Hessian lies along a single smoothing parameter (listed in
 \code{hessian_negative_directions}), or, when the analytic Hessian was
 computed, a Newton step would still lower the -2 REML criterion by more
-than 0.1 (\code{predicted_decrease}). Negative curvature that mixes several
+than 0.1, or than the optimizer's relative tolerance times the
+criterion when the fit records a larger one (\code{predicted_decrease}).
+A sparse location-scale fit takes one Newton step with that Hessian
+before reporting, keeps it only when the criterion decreases, and
+records the result in \code{outer_curvature$newton_polish}. Negative curvature that mixes several
 smoothing parameters is reported as \code{indefinite_outer_hessian}. Such a
 fit also reports \code{newton_step_max}, the largest coordinate of that Newton
 step on the log smoothing-parameter scale, and

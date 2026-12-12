@@ -76,6 +76,8 @@
         optimizer_maxit=control$optimizer_maxit,
         optimizer_gradient_tolerance=
             control$optimizer_gradient_tolerance,
+        optimizer_relative_tolerance=
+            control$optimizer_relative_tolerance,
         inner_tolerance=control$inner_tolerance,
         inner_relative_tolerance=control$inner_relative_tolerance,
         inner_maxit=control$inner_maxit,
@@ -208,21 +210,40 @@
     sample <- lapply(assemblies, function(assembly) {
         .cdrgam_sparse_design_chunk(assembly, sample_rows)
     })
-    projected_bytes <- sum(vapply(sample, utils::object.size, numeric(1))) *
-        observation_count / sample_count
+    # The cache holds each design and its column split for the moment
+    # kernel, whose dense block repeats the dense columns as a base matrix.
+    # Row groups store the sparse columns again as dense blocks, which take
+    # at most about as much memory as the sparse chunk itself. With several
+    # moment workers, the kept row-range splits hold one more copy of the
+    # split and its groups, so the projection counts the cache twice.
+    projected_bytes <- 2 * sum(vapply(sample, function(chunk) {
+        2 * utils::object.size(chunk) + utils::object.size(
+            .sparse_column_split(chunk)$dense_block
+        )
+    }, numeric(1))) * observation_count / sample_count
+    # The cache replaces rebuilding every design chunk in every moments pass,
+    # which on large designs costs about 20 times as long as a cached pass.
+    # The projection already overstates the cache, so a quarter of available
+    # memory leaves room for the factor, traces, and workers.
     memory <- .cdrgam_memory_availability()
     enabled <- is.finite(memory$available_bytes) &&
-        1.25 * projected_bytes <= 0.1 * memory$available_bytes
+        1.25 * projected_bytes <= 0.25 * memory$available_bytes
     if (enabled) {
         assemblies <- lapply(assemblies, function(assembly) {
             assembly$cached_design <- .cdrgam_sparse_design_chunk(
                 assembly, seq_len(assembly$observation_count)
             )
+            assembly$cached_split <- .sparse_column_split(
+                assembly$cached_design, row_groups=TRUE
+            )
+            assembly$split_store <- new.env(parent=emptyenv())
             assembly
         })
     }
     bytes <- if (enabled) sum(vapply(assemblies, function(assembly) {
-        utils::object.size(assembly$cached_design)
+        utils::object.size(assembly$cached_design) +
+            utils::object.size(assembly$cached_split$dense_block) +
+            utils::object.size(assembly$cached_split$groups)
     }, numeric(1))) else 0
     list(
         assemblies=assemblies,
@@ -264,6 +285,34 @@
         .cdrgam_positive_integer(workers, 'gaulss moment worker count'),
         length(starts)
     )
+    # Cached designs carry a column split, so each information product reuses
+    # the dense block instead of rebuilding it from the sparse design.
+    # Row-range splits are built once, before workers fork, and kept on the
+    # assembly's split store for later iterations.
+    information_design <- function(assembly, X, rows) {
+        split <- assembly$cached_split
+        if (is.null(split)) return(X)
+        if (length(rows) == split$rows &&
+                identical(rows, seq_len(split$rows))) {
+            return(split)
+        }
+        store <- assembly$split_store
+        key <- paste(rows[[1L]], rows[[length(rows)]], length(rows))
+        if (is.environment(store) && !is.null(store[[key]])) {
+            return(store[[key]])
+        }
+        part <- .sparse_column_split_rows(split, rows)
+        if (is.environment(store)) assign(key, part, envir=store)
+        part
+    }
+    gradient_part <- function(assembly, X, rows, score) {
+        if (is.null(assembly$cached_split)) {
+            return(as.numeric(Matrix::crossprod(X, score)))
+        }
+        .sparse_split_vector_crossprod(
+            information_design(assembly, NULL, rows), score
+        )
+    }
     evaluate <- function(local_batches) {
         location_gradient <- if (use_location) numeric(location$dimension)
         scale_gradient <- if (use_scale) numeric(scale$dimension)
@@ -271,10 +320,10 @@
         scale_sum <- .sparse_pairwise_sum()
         cross_sum <- .sparse_pairwise_sum()
         for (rows in local_batches) {
-        X_location <- if (use_location) {
+        X_location <- if (use_location && is.null(location$cached_split)) {
             .cdrgam_sparse_design_chunk(location, rows)
         }
-        X_scale <- if (use_scale) {
+        X_scale <- if (use_scale && is.null(scale$cached_split)) {
             .cdrgam_sparse_design_chunk(scale, rows)
         }
         sigma_rows <- sigma[rows]
@@ -283,14 +332,13 @@
         weight_rows <- weights[rows]
         if (use_location) {
             location_score <- weight_rows * (-residual_rows / sigma_rows^2)
-            location_gradient <- location_gradient + as.numeric(
-                Matrix::crossprod(X_location, location_score)
-            )
+            location_gradient <- location_gradient +
+                gradient_part(location, X_location, rows, location_score)
             if (isTRUE(include_information)) {
-                weighted_location <- Matrix::Diagonal(
-                    x=sqrt(weight_rows / sigma_rows^2)
-                ) %*% X_location
-                location_part <- Matrix::crossprod(weighted_location)
+                location_part <- .sparse_chunk_crossprod(
+                    information_design(location, X_location, rows),
+                    weights=weight_rows / sigma_rows^2
+                )
                 location_sum$add(location_part)
             }
         }
@@ -298,9 +346,8 @@
             scale_score <- weight_rows * q_rows * (
                 1 / sigma_rows - residual_rows^2 / sigma_rows^3
             )
-            scale_gradient <- scale_gradient + as.numeric(
-                Matrix::crossprod(X_scale, scale_score)
-            )
+            scale_gradient <- scale_gradient +
+                gradient_part(scale, X_scale, rows, scale_score)
             if (isTRUE(include_information)) {
                 scale_part <- if (isTRUE(include_observed)) {
                     scale_weight <- weight_rows * (
@@ -312,15 +359,15 @@
                                     3 * residual_rows^2 / sigma_rows^4
                             )
                     )
-                    Matrix::crossprod(
-                        X_scale,
-                        Matrix::Diagonal(x=scale_weight) %*% X_scale
+                    .sparse_chunk_crossprod(
+                        information_design(scale, X_scale, rows),
+                        weights=scale_weight
                     )
                 } else {
-                    weighted_scale <- Matrix::Diagonal(
-                        x=sqrt(weight_rows * 2 * q_rows^2 / sigma_rows^2)
-                    ) %*% X_scale
-                    Matrix::crossprod(weighted_scale)
+                    .sparse_chunk_crossprod(
+                        information_design(scale, X_scale, rows),
+                        weights=weight_rows * 2 * q_rows^2 / sigma_rows^2
+                    )
                 }
                 scale_sum$add(scale_part)
             }
@@ -328,9 +375,18 @@
         if (isTRUE(include_observed)) {
             cross_weight <- weight_rows * 2 * q_rows * residual_rows /
                 sigma_rows^3
-            cross_part <- if (isTRUE(include_cross)) Matrix::crossprod(
-                X_location, Matrix::Diagonal(x=cross_weight) %*% X_scale
-            ) else NULL
+            cross_part <- if (isTRUE(include_cross)) {
+                left <- information_design(location, X_location, rows)
+                right <- information_design(scale, X_scale, rows)
+                if (inherits(left, 'cdrgam_column_split') &&
+                        inherits(right, 'cdrgam_column_split')) {
+                    .sparse_split_crossprod_pair(
+                        left, right, weights=cross_weight
+                    )
+                } else Matrix::crossprod(
+                    X_location, Matrix::Diagonal(x=cross_weight) %*% X_scale
+                )
+            } else NULL
             if (isTRUE(include_cross)) {
                 cross_sum$add(cross_part)
             }
@@ -367,6 +423,25 @@
                 )
             })
         )
+    }
+    if (cached) {
+        # Keep only the current row ranges, so trying another worker count
+        # does not leave a second copy of the design.
+        batches <- unlist(groups, recursive=FALSE)
+        keys <- vapply(batches, function(batch) {
+            paste(batch[[1L]], batch[[length(batch)]], length(batch))
+        }, character(1))
+        for (assembly in list(location, scale)) {
+            store <- assembly$split_store
+            if (is.environment(store)) {
+                stale <- setdiff(ls(store, all.names=TRUE), keys)
+                if (length(stale)) rm(list=stale, envir=store)
+            }
+        }
+        for (batch in batches) {
+            if (use_location) information_design(location, NULL, batch)
+            if (use_scale) information_design(scale, NULL, batch)
+        }
     }
     parts <- if (workers > 1L && .Platform$OS.type != 'windows') {
         .cdrgam_with_blas_threads(blas_threads, suppressWarnings(
@@ -1535,12 +1610,158 @@
     )
 }
 
-.cdrgam_gaulss_inner_algorithm <- function(algorithm='auto', dimension) {
+# Returns the direct Newton step for the joint gaulss system and its factor,
+# or NULL when the observed penalized Hessian cannot be factored or the step
+# is not a descent direction. `moments` must hold observed information with
+# the location-by-scale block. A `previous` factor of the same pattern is
+# updated numerically, which skips the symbolic analysis.
+.cdrgam_gaulss_newton_step <- function(
+        moments, penalties, gradients, dimensions, previous=NULL
+) {
+    attempt <- .cdrgam_gaulss_newton_attempt(
+        moments, penalties, gradients, dimensions, previous
+    )
+    attempt$step
+}
+
+# Returns `step`, the Newton step or NULL, and `reason`, why the step was
+# refused: `no cross block`, `not positive definite` (the Cholesky
+# factorization failed), `non-finite step`, or `not a descent direction`.
+.cdrgam_gaulss_newton_attempt <- function(
+        moments, penalties, gradients, dimensions, previous=NULL
+) {
+    refuse <- function(reason) list(step=NULL, reason=reason)
+    information <- moments$information
+    if (is.null(information$cross)) return(refuse('no cross block'))
+    hessian <- Matrix::forceSymmetric(rbind(
+        cbind(information$location + penalties$location, information$cross),
+        cbind(Matrix::t(information$cross), information$scale + penalties$scale)
+    ), uplo='U')
+    gradient <- unlist(gradients, use.names=FALSE)
+    attempt <- function(expression) tryCatch(
+        withCallingHandlers(
+            expression,
+            warning=function(warning) stop(conditionMessage(warning))
+        ),
+        error=function(error) NULL
+    )
+    solve <- function(factor) -as.numeric(Matrix::solve(factor, gradient))
+    # An updated factor keeps the previous symbolic pattern; check the solve
+    # so that a changed Hessian pattern falls back to a fresh factorization.
+    solved <- function(step) all(is.finite(step)) && sqrt(sum(
+        (as.numeric(hessian %*% step) + gradient)^2
+    )) <= 1e-8 * max(1, sqrt(sum(gradient^2)))
+    factor <- if (!is.null(previous)) attempt(Matrix::update(previous, hessian))
+    step <- if (!is.null(factor)) solve(factor)
+    if (is.null(factor) || !solved(step)) {
+        factor <- attempt(Matrix::Cholesky(hessian, perm=TRUE, LDL=FALSE))
+        if (is.null(factor)) return(refuse('not positive definite'))
+        step <- solve(factor)
+    }
+    if (!all(is.finite(step))) return(refuse('non-finite step'))
+    if (sum(gradient * step) >= 0) return(refuse('not a descent direction'))
+    location <- seq_len(dimensions[['location']])
+    list(step=list(
+        steps=list(location=step[location], scale=step[-location]),
+        factor=factor
+    ), reason=NA_character_)
+}
+
+# A modified Newton step for when the observed penalized Hessian cannot be
+# factored or gives no descent direction. The observed scale and
+# location-by-scale curvature is blended toward the expected information,
+# whose penalized Hessian is positive definite: the scale block becomes
+# E + weight * (O - E) and the cross block weight * C, for the largest weight
+# in `weights` that gives a descent step. `observed` holds observed moments
+# and `expected` the expected moments at the same coefficients. The location
+# block is the same in both. It returns `step`, the step or NULL when no
+# weight works; `weight`, the weight used; and `reasons`, named by weight,
+# why each larger weight was refused.
+.cdrgam_gaulss_blended_newton_step <- function(
+        observed, expected, penalties, gradients, dimensions, previous=NULL,
+        weights=c(0.5, 0.25)
+) {
+    reasons <- character()
+    if (is.null(observed$information$cross)) {
+        return(list(step=NULL, weight=NA_real_, reasons=reasons))
+    }
+    difference <- observed$information$scale - expected$information$scale
+    for (weight in weights) {
+        blended <- list(information=list(
+            location=expected$information$location,
+            scale=expected$information$scale + weight * difference,
+            cross=weight * observed$information$cross
+        ))
+        attempt <- .cdrgam_gaulss_newton_attempt(
+            blended, penalties, gradients, dimensions, previous
+        )
+        if (!is.null(attempt$step)) {
+            return(list(step=attempt$step, weight=weight, reasons=reasons))
+        }
+        reasons[[format(weight)]] <- attempt$reason
+    }
+    list(step=NULL, weight=NA_real_, reasons=reasons)
+}
+
+# Chooses the inner algorithm. `auto` uses `joint`, which factors the full
+# penalized Hessian, unless its estimated factor needs more than a quarter of
+# `available_bytes`; then it uses the matrix-free `mixed` algorithm. Without
+# an estimate, `auto` uses `joint`.
+.cdrgam_gaulss_inner_algorithm <- function(
+        algorithm='auto', dimension, factor_bytes=NULL, available_bytes=NULL
+) {
     algorithm <- match.arg(
         algorithm, c('auto', 'mixed', 'schur', 'alternating', 'joint')
     )
     if (!identical(algorithm, 'auto')) return(algorithm)
-    if (dimension >= 256L) 'mixed' else 'joint'
+    too_large <- length(factor_bytes) == 1L && is.finite(factor_bytes) &&
+        length(available_bytes) == 1L && is.finite(available_bytes) &&
+        factor_bytes > 0.25 * available_bytes
+    if (too_large) 'mixed' else 'joint'
+}
+
+# Estimates the bytes of a sparse Cholesky factor of the full penalized gaulss
+# Hessian. The Hessian pattern is the union of the location, location-by-scale,
+# and scale cross-product patterns of the designs and the penalty patterns.
+# Factoring a diagonally dominant matrix with that pattern gives the factor's
+# nonzero count without forming the Hessian values.
+.cdrgam_gaulss_joint_factor_bytes <- function(assemblies) {
+    pattern <- function(X) {
+        X <- methods::as(methods::as(X, 'CsparseMatrix'), 'generalMatrix')
+        X@x <- rep.int(1, length(X@x))
+        X
+    }
+    location <- pattern(.cdrgam_sparse_design_chunk(
+        assemblies$location, seq_len(assemblies$location$observation_count)
+    ))
+    scale <- pattern(.cdrgam_sparse_design_chunk(
+        assemblies$scale, seq_len(assemblies$scale$observation_count)
+    ))
+    penalty_pattern <- function(assembly) {
+        dimension <- assembly$dimension
+        output <- Matrix::sparseMatrix(
+            i=integer(), j=integer(), x=numeric(), dims=c(dimension, dimension)
+        )
+        for (component in assembly$penalty_components) {
+            output <- output + abs(methods::as(component, 'generalMatrix'))
+        }
+        output
+    }
+    structure <- rbind(
+        cbind(Matrix::crossprod(location) + penalty_pattern(
+            assemblies$location
+        ), Matrix::crossprod(location, scale)),
+        cbind(Matrix::crossprod(scale, location), Matrix::crossprod(scale) +
+            penalty_pattern(assemblies$scale))
+    )
+    structure <- methods::as(structure, 'generalMatrix')
+    structure@x <- rep.int(-1, length(structure@x))
+    dominant <- Matrix::forceSymmetric(structure + Matrix::Diagonal(
+        nrow(structure), x=diff(structure@p) + 2
+    ), uplo='U')
+    factor <- Matrix::Cholesky(dominant, perm=TRUE, LDL=FALSE, super=FALSE)
+    # A simplicial factor stores one double and one row index per nonzero.
+    12 * length(factor@x)
 }
 
 .cdrgam_gaulss_forcing_tolerance <- function(
@@ -1924,6 +2145,18 @@
             is.finite(initial$mixed_iterations)) {
         as.integer(initial$mixed_iterations)
     } else 0L
+    # The joint algorithm takes direct Newton steps on the observed penalized
+    # Hessian, including the location-by-scale block, after two Fisher steps.
+    # A Hessian that cannot be factored, or a step that does not descend,
+    # is retried with the observed scale and cross curvature blended toward
+    # the expected information, and otherwise falls back to the Fisher step.
+    # After three consecutive fallbacks, Newton steps pause for 2, 4, 8, then
+    # at most 16 Fisher iterations before the next attempt, because Newton steps often fail far from the
+    # optimum and succeed once Fisher steps have moved closer.
+    newton_failures <- 0L
+    newton_retry_delay <- 0L
+    newton_steps <- 0L
+    newton_factor <- NULL
     for (iteration in seq_len(maxit)) {
         global_iteration <- mixed_iteration_offset + iteration
         if (is.function(checkpoint)) checkpoint(
@@ -1947,6 +2180,11 @@
         coupled_eligible <- algorithm %in% c('mixed', 'schur') &&
             global_iteration > 2L && !coupled_disabled
         coupled_step <- coupled_eligible && coupled_retry_delay <= 0L
+        newton_step <- identical(algorithm, 'joint') &&
+            global_iteration > 2L && newton_retry_delay <= 0L
+        if (!newton_step && newton_retry_delay > 0L) {
+            newton_retry_delay <- newton_retry_delay - 1L
+        }
         if (coupled_eligible && !coupled_step) {
             notify(
                 'coupled update skipped',
@@ -1974,7 +2212,8 @@
         )
         moments <- .cdrgam_gaulss_sparse_moments(
             assemblies, coefficients, sigma, q, residual, weights,
-            include_observed=coupled_step, include_cross=FALSE,
+            include_observed=coupled_step || newton_step,
+            include_cross=newton_step,
             workers=resolved_moment_workers,
             blas_threads=max(1L, cores %/% resolved_moment_workers)
         )
@@ -2318,37 +2557,86 @@
             }
             next
         }
-        systems <- list(
-            location=Matrix::forceSymmetric(
-                moments$information$location + penalties$location, uplo='U'
-            ),
-            scale=Matrix::forceSymmetric(
-                moments$information$scale + penalties$scale, uplo='U'
+        newton_attempt <- if (newton_step) .cdrgam_gaulss_newton_attempt(
+            moments, penalties, gradients, dimensions, newton_factor
+        )
+        newton <- newton_attempt$step
+        if (newton_step && is.null(newton)) {
+            observed <- moments
+            # The Fisher step needs the expected scale information.
+            moments <- .cdrgam_gaulss_sparse_moments(
+                assemblies, coefficients, sigma, q, residual, weights,
+                workers=resolved_moment_workers,
+                blas_threads=max(1L, cores %/% resolved_moment_workers)
             )
-        )
-        location_factorization <- .cdrgam_gaulss_step_factor(
-            systems$location,
-            assemblies$location$supernodal,
-            factor_location
-        )
-        scale_factorization <- .cdrgam_gaulss_step_factor(
-            systems$scale,
-            assemblies$scale$supernodal,
-            factor_scale
-        )
-        factor_location <- location_factorization$factor
-        factor_scale <- scale_factorization$factor
-        maximum_damping <- max(
-            maximum_damping,
-            location_factorization$damping,
-            scale_factorization$damping
-        )
-        steps <- list(
-            location=-as.numeric(.cdr_factor_solve(
-                factor_location, gradients$location
-            )),
-            scale=-as.numeric(.cdr_factor_solve(factor_scale, gradients$scale))
-        )
+            blended <- .cdrgam_gaulss_blended_newton_step(
+                observed, moments, penalties, gradients, dimensions,
+                newton_factor
+            )
+            newton <- blended$step
+            if (is.null(newton)) {
+                newton_failures <- newton_failures + 1L
+                if (newton_failures >= 3L) {
+                    newton_retry_delay <- as.integer(min(16L,
+                        2L^min(4L, newton_failures - 2L)))
+                }
+            }
+            notify(
+                'Newton step rejected',
+                iteration=global_iteration,
+                failures=newton_failures,
+                retry_delay=newton_retry_delay,
+                reason=newton_attempt$reason,
+                blended_weight=if (is.null(newton)) 'none' else blended$weight,
+                blended_reasons=if (length(blended$reasons)) paste(
+                    paste0(names(blended$reasons), ': ', blended$reasons),
+                    collapse='; '
+                ) else 'none'
+            )
+            rm(observed)
+        }
+        if (!is.null(newton)) {
+            newton_factor <- newton$factor
+            newton_failures <- 0L
+            newton_steps <- newton_steps + 1L
+            steps <- newton$steps
+        } else {
+            systems <- list(
+                location=Matrix::forceSymmetric(
+                    moments$information$location + penalties$location,
+                    uplo='U'
+                ),
+                scale=Matrix::forceSymmetric(
+                    moments$information$scale + penalties$scale,
+                    uplo='U'
+                )
+            )
+            location_factorization <- .cdrgam_gaulss_step_factor(
+                systems$location,
+                assemblies$location$supernodal,
+                factor_location
+            )
+            scale_factorization <- .cdrgam_gaulss_step_factor(
+                systems$scale,
+                assemblies$scale$supernodal,
+                factor_scale
+            )
+            factor_location <- location_factorization$factor
+            factor_scale <- scale_factorization$factor
+            maximum_damping <- max(
+                maximum_damping,
+                location_factorization$damping,
+                scale_factorization$damping
+            )
+            steps <- list(
+                location=-as.numeric(.cdr_factor_solve(
+                    factor_location, gradients$location
+                )),
+                scale=-as.numeric(.cdr_factor_solve(
+                    factor_scale, gradients$scale
+                ))
+            )
+        }
         gradient_vector <- unlist(gradients, use.names=FALSE)
         step_vector <- unlist(steps, use.names=FALSE)
         step_norm <- max(abs(step_vector))
@@ -2363,7 +2651,7 @@
         step_size <- 1
         minimum_step <- 2^-20
         accepted <- FALSE
-        step_mode <- 'joint'
+        step_mode <- if (!is.null(newton)) 'newton' else 'joint'
         accepted_step <- NULL
         best_line_search_change <- Inf
         while (step_size >= minimum_step) {
@@ -2516,6 +2804,7 @@
         ),
         converged=converged,
         iterations=iteration,
+        newton_steps=newton_steps,
         gradient_norm=gradient_norm,
         termination=termination,
         step_norm=step_norm,
@@ -3160,6 +3449,29 @@
     Matrix::forceSymmetric(derivative, uplo='U')
 }
 
+# Returns the location, location-by-scale, and scale blocks of a weighted
+# joint cross product for one set of design rows: crossprod(X_location,
+# location_weight * X_location) and the corresponding cross and scale blocks.
+# The designs are chunks or splits from `.sparse_column_split()`; a chunk is
+# split once so its dense columns use BLAS in all three products.
+.cdrgam_gaulss_weighted_blocks <- function(
+        location, scale, location_weight, cross_weight, scale_weight
+) {
+    if (!inherits(location, 'cdrgam_column_split')) {
+        location <- .sparse_column_split(location)
+    }
+    if (!inherits(scale, 'cdrgam_column_split')) {
+        scale <- .sparse_column_split(scale)
+    }
+    list(
+        location=.sparse_chunk_crossprod(location, weights=location_weight),
+        cross=.sparse_split_crossprod_pair(
+            location, scale, weights=cross_weight
+        ),
+        scale=.sparse_chunk_crossprod(scale, weights=scale_weight)
+    )
+}
+
 .cdrgam_gaulss_sparse_hessian_direction <- function(
         assemblies, solution, coefficient_derivative, b
 ) {
@@ -3222,21 +3534,13 @@
             cross_scale_weight * d_scale
         d_scale_weight <- -scale_residual_weight * d_location +
             scale_q_weight * q_rows * d_scale
-        location_part <- Matrix::crossprod(
-            X_location,
-            Matrix::Diagonal(x=d_location_weight) %*% X_location
+        blocks <- .cdrgam_gaulss_weighted_blocks(
+            X_location, X_scale,
+            d_location_weight, d_cross_weight, d_scale_weight
         )
-        cross_part <- Matrix::crossprod(
-            X_location,
-            Matrix::Diagonal(x=d_cross_weight) %*% X_scale
-        )
-        scale_part <- Matrix::crossprod(
-            X_scale,
-            Matrix::Diagonal(x=d_scale_weight) %*% X_scale
-        )
-        location_sum$add(location_part)
-        cross_sum$add(cross_part)
-        scale_sum$add(scale_part)
+        location_sum$add(blocks$location)
+        cross_sum$add(blocks$cross)
+        scale_sum$add(blocks$scale)
     }
     location <- location_sum$result()
     cross <- cross_sum$result()
@@ -3329,32 +3633,27 @@
                 2 * q^2 / sigma^3 + 9 * q * residual^2 / sigma^4 -
                 12 * q^2 * residual^2 / sigma^5
         )
+        # Split each design once; forked workers share the splits.
+        splits <- lapply(names(cached_design), function(parameter) {
+            split <- assemblies[[parameter]]$cached_split
+            if (is.null(split)) .sparse_column_split(cached_design[[parameter]])
+            else split
+        })
+        names(splits) <- names(cached_design)
         evaluate <- function(index) {
             d_location <- direction$location[, index]
             d_scale <- direction$scale[, index]
-            location_part <- Matrix::crossprod(
-                cached_design$location,
-                Matrix::Diagonal(
-                    x=location_scale_weight * d_scale
-                ) %*% cached_design$location
-            )
-            cross_part <- Matrix::crossprod(
-                cached_design$location,
-                Matrix::Diagonal(x=
-                    cross_location_weight * d_location +
-                        cross_scale_weight * d_scale
-                ) %*% cached_design$scale
-            )
-            scale_part <- Matrix::crossprod(
-                cached_design$scale,
-                Matrix::Diagonal(x=
-                    -scale_residual_weight * d_location +
-                        scale_q_weight * q * d_scale
-                ) %*% cached_design$scale
+            blocks <- .cdrgam_gaulss_weighted_blocks(
+                splits$location, splits$scale,
+                location_scale_weight * d_scale,
+                cross_location_weight * d_location +
+                    cross_scale_weight * d_scale,
+                -scale_residual_weight * d_location +
+                    scale_q_weight * q * d_scale
             )
             Matrix::forceSymmetric(rbind(
-                cbind(location_part, cross_part),
-                cbind(Matrix::t(cross_part), scale_part)
+                cbind(blocks$location, blocks$cross),
+                cbind(Matrix::t(blocks$cross), blocks$scale)
             ), uplo='U')
         }
         output <- suppressWarnings(parallel::mclapply(
@@ -3413,6 +3712,8 @@
                     9 * q_rows * residual_rows^2 / sigma_rows^4 -
                     12 * q_rows^2 * residual_rows^2 / sigma_rows^5
         )
+        split_location <- .sparse_column_split(X_location)
+        split_scale <- .sparse_column_split(X_scale)
         for (index in seq_len(count)) {
             d_location <- direction$location[, index]
             d_scale <- direction$scale[, index]
@@ -3421,18 +3722,13 @@
                 cross_scale_weight * d_scale
             d_scale_weight <- -scale_residual_weight * d_location +
                 scale_q_weight * q_rows * d_scale
-            location_part <- Matrix::crossprod(
-                X_location,
-                Matrix::Diagonal(x=d_location_weight) %*% X_location
+            blocks <- .cdrgam_gaulss_weighted_blocks(
+                split_location, split_scale,
+                d_location_weight, d_cross_weight, d_scale_weight
             )
-            cross_part <- Matrix::crossprod(
-                X_location,
-                Matrix::Diagonal(x=d_cross_weight) %*% X_scale
-            )
-            scale_part <- Matrix::crossprod(
-                X_scale,
-                Matrix::Diagonal(x=d_scale_weight) %*% X_scale
-            )
+            location_part <- blocks$location
+            cross_part <- blocks$cross
+            scale_part <- blocks$scale
             location[[index]] <- if (is.null(location[[index]])) {
                 location_part
             } else location[[index]] + location_part
@@ -3573,7 +3869,19 @@
                 workers=trace_workers
             )
         },
-        trace_workers=trace_workers
+        trace_workers=trace_workers,
+        likelihood_traces=if (isTRUE(getOption(
+                'cdrgam.gaulss_trace_kernel', TRUE))) {
+            function(coefficient_derivatives) {
+                .cdrgam_gaulss_likelihood_traces(
+                    assemblies,
+                    solution,
+                    solution$factor,
+                    coefficient_derivatives,
+                    .cdrgam_gaulss_b(family)
+                )
+            }
+        }
     )
 }
 
@@ -3583,37 +3891,51 @@
 # lambda_j <- lambda_j r_j the -2 LAML score is zero except for the change of
 # the likelihood Hessian with the coefficients, which the update omits
 # (Wood and Fasiolo, 2017).
-.cdrgam_gaulss_efs_ratios <- function(assemblies, solution, sp) {
+.cdrgam_gaulss_efs_ratios <- function(assemblies, solution, sp, workers=1L) {
     dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
     ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
     beta <- solution$coefficients
-    ratios <- numeric(length(sp))
+    derivatives <- list()
+    penalty_scores <- numeric()
     offset <- 0L
     for (parameter in names(assemblies)) {
         count <- length(assemblies[[parameter]]$penalty_components)
         indices <- offset + seq_len(count)
-        penalty_scores <- .sparse_penalty_logdet_score(
+        penalty_scores <- c(penalty_scores, .sparse_penalty_logdet_score(
             assemblies[[parameter]]$blocks, sp[indices], count
-        )
+        ))
         for (local_index in seq_len(count)) {
             global_index <- offset + local_index
-            derivative <- .cdrgam_distributional_global_penalty(
-                assemblies, ranges, parameter, local_index, sp[[global_index]]
-            )
-            quadratic <- as.numeric(Matrix::crossprod(
-                beta, derivative %*% beta
-            ))
-            trace <- .sparse_logdet_score(
-                solution$factor, derivative, chunk_size=256L
-            )
-            numerator <- penalty_scores[[local_index]] - trace
-            ratios[[global_index]] <- if (quadratic > 0 && numerator > 0) {
-                numerator / quadratic
-            } else if (numerator <= 0) 0 else Inf
+            derivatives[[global_index]] <-
+                .cdrgam_distributional_global_penalty(
+                    assemblies, ranges, parameter, local_index,
+                    sp[[global_index]]
+                )
         }
         offset <- offset + count
     }
-    ratios
+    if (!length(derivatives)) return(numeric())
+    # All traces tr(A^{-1} D_j) in one selected-inverse pass, which groups
+    # penalties that share a support and spreads inverse columns over
+    # `workers`.
+    traces <- .sparse_logdet_scores(
+        solution$factor,
+        derivatives,
+        rep.int(1, length(derivatives)),
+        chunk_size=.cdrgam_sparse_trace_chunk_size(
+            sum(dimensions), workers
+        ),
+        workers=workers
+    )
+    vapply(seq_along(derivatives), function(index) {
+        quadratic <- as.numeric(Matrix::crossprod(
+            beta, derivatives[[index]] %*% beta
+        ))
+        numerator <- penalty_scores[[index]] - traces[[index]]
+        if (quadratic > 0 && numerator > 0) {
+            numerator / quadratic
+        } else if (numerator <= 0) 0 else Inf
+    }, numeric(1))
 }
 
 # Runs extended Fellner-Schall updates rho_j <- rho_j + log(r_j) on the log
@@ -4674,7 +4996,8 @@
             evaluate=function(log_sp) evaluate(log_sp),
             ratios=function(evaluation, log_sp) {
                 .cdrgam_gaulss_efs_ratios(
-                    assemblies, evaluation$solution, exp(log_sp)
+                    assemblies, evaluation$solution, exp(log_sp),
+                    workers=control$gradient_workers
                 )
             },
             log_sp=parameters,
@@ -4956,6 +5279,11 @@
             is.finite(checkpoint_state$best_criterion)
         if (use_optimizer_state) {
             parameters <- as.numeric(saved_optimizer_state$parameters)
+        } else {
+            parameters <- .cdrgam_gaulss_recover_start(
+                parameters, evaluate, upper_bound,
+                best_parameters=best_parameters, reporter=reporter
+            )
         }
         optimization <- .safeguarded_outer_bfgs(
             par=parameters,
@@ -4965,6 +5293,7 @@
             upper=upper_bound,
             maxit=control$optimizer_maxit,
             gradient_tolerance=control$optimizer_gradient_tolerance,
+            relative_tolerance=control$optimizer_relative_tolerance,
             initial_radius=control$optimizer_trust_radius,
             progress=optimizer_progress_callback,
             state=if (use_optimizer_state) saved_optimizer_state else NULL,
@@ -5007,14 +5336,19 @@
     projected_gradient[at_lower & projected_gradient > 0] <- 0
     projected_gradient[at_upper & projected_gradient < 0] <- 0
     optimization$projected_gradient <- projected_gradient
-    if (max(abs(projected_gradient)) >
-            control$optimizer_gradient_tolerance) {
+    gradient_tolerance <- if (is.null(
+        control$optimizer_relative_tolerance
+    )) control$optimizer_gradient_tolerance else {
+        5 * control$optimizer_relative_tolerance * abs(optimization$value)
+    }
+    optimization$gradient_tolerance <- gradient_tolerance
+    if (max(abs(projected_gradient)) > gradient_tolerance) {
         optimization$convergence <- 1L
         score_message <- paste0(
             'outer score ',
             format(max(abs(projected_gradient)), digits=5),
             ' exceeds tolerance ',
-            format(control$optimizer_gradient_tolerance, digits=5)
+            format(gradient_tolerance, digits=5)
         )
         if (is.null(optimization$message) || !nzchar(optimization$message)) {
             optimization$message <- score_message
@@ -5055,6 +5389,19 @@
     list(
         optimization=optimization,
         solution=solution,
+        evaluate=evaluate,
+        bounds=list(lower=lower_bound, upper=upper_bound),
+        finish_checkpoint=function(evaluation, optimization) {
+            write_checkpoint(
+                optimization$par, evaluation, phase='exact',
+                stage=if (identical(optimization$convergence, 0L)) {
+                    'complete'
+                } else 'optimization',
+                optimization=if (identical(optimization$convergence, 0L)) {
+                    optimization
+                }
+            )
+        },
         evaluations=evaluations,
         score_evaluations=score_evaluations,
         stochastic_score_evaluations=stochastic_score_evaluations,
@@ -5135,14 +5482,15 @@
     }
     allowed <- c(
         'crossprod_chunk_size', 'supernodal', 'optimizer_maxit',
-        'optimizer_gradient_tolerance', 'optimizer_trust_radius',
+        'optimizer_gradient_tolerance', 'optimizer_relative_tolerance',
+        'optimizer_trust_radius',
         'inner_tolerance', 'inner_relative_tolerance', 'inner_maxit',
         'inner_adaptive_maxit',
         'inner_algorithm', 'inner_schur_rank',
         'cores', 'gradient',
         'gradient_probes', 'gradient_workers', 'score_batch_size',
         'qncv_batch_size', 'warmup', 'efs_maxit',
-        'exact_inner_relative_tolerance'
+        'exact_inner_relative_tolerance', 'outer_hessian'
     )
     unknown <- setdiff(names(sparse_control), allowed)
     if (length(unknown)) {
@@ -5155,9 +5503,16 @@
         optimizer_maxit=if (is.null(sparse_control$optimizer_maxit)) {
             500L
         } else as.integer(sparse_control$optimizer_maxit),
-        optimizer_gradient_tolerance=if (is.null(
+        # By default the outer optimizer uses mgcv's relative convergence
+        # test with mgcv's default conv.tol; an explicit absolute
+        # optimizer_gradient_tolerance replaces it.
+        optimizer_gradient_tolerance=
+            sparse_control$optimizer_gradient_tolerance,
+        optimizer_relative_tolerance=if (!is.null(
             sparse_control$optimizer_gradient_tolerance
-        )) 2e-3 else sparse_control$optimizer_gradient_tolerance,
+        )) NULL else if (is.null(
+            sparse_control$optimizer_relative_tolerance
+        )) 1e-6 else sparse_control$optimizer_relative_tolerance,
         optimizer_trust_radius=if (is.null(
             sparse_control$optimizer_trust_radius
         )) 2 else sparse_control$optimizer_trust_radius,
@@ -5265,8 +5620,19 @@
         integer(1)
     ))
     dimension <- sum(vapply(assemblies, `[[`, integer(1), 'dimension'))
+    joint_factor_bytes <- if (identical(requested_inner_algorithm, 'auto')) {
+        .cdrgam_gaulss_joint_factor_bytes(assemblies)
+    }
     control$inner_algorithm <- .cdrgam_gaulss_inner_algorithm(
-        requested_inner_algorithm, dimension
+        requested_inner_algorithm, dimension,
+        factor_bytes=joint_factor_bytes,
+        available_bytes=.cdrgam_memory_availability()$available_bytes
+    )
+    if (!is.null(joint_factor_bytes)) reporter$emit(
+        1L,
+        'inner algorithm selected',
+        algorithm=control$inner_algorithm,
+        joint_factor_megabytes=format(joint_factor_bytes / 1024^2, digits=5)
     )
     gradient_method <- if (qncv) {
         'exact'
@@ -5290,6 +5656,9 @@
     control$cores <- cores
     control$inner_blas_threads <- cores
     control$gradient_method <- gradient_method
+    control$outer_hessian <- if (is.null(sparse_control$outer_hessian)) {
+        'auto'
+    } else match.arg(sparse_control$outer_hessian, c('auto', 'always', 'never'))
     warmup_requested <- if (is.null(sparse_control$warmup)) 'auto' else {
         match.arg(sparse_control$warmup, c('auto', 'efs', 'stochastic', 'none'))
     }
@@ -5367,7 +5736,8 @@
             control$inner_algorithm, 'schur'
         )) control$inner_schur_rank else 0L,
         inner_solver=paste(
-            'streamed sparse', control$inner_algorithm, 'Fisher scoring'
+            'streamed sparse', control$inner_algorithm,
+            .cdrgam_gaulss_inner_method(control$inner_algorithm)
         )
     )
     checkpoint_signature <- .cdrgam_distributional_checkpoint_signature(
@@ -5396,6 +5766,42 @@
         control$gradient_design_cache <- result$score_plan$design_cache
     }
     solution <- result$solution
+    outer_curvature <- if (qncv) NULL else {
+        .cdrgam_gaulss_outer_curvature(
+            assemblies, solution, family, result$optimization, control,
+            reporter=reporter
+        )
+    }
+    if (!is.null(result$evaluate) &&
+            identical(outer_curvature$status, 'computed')) {
+        polish <- .cdrgam_gaulss_newton_polish(
+            result$evaluate, outer_curvature, result$optimization,
+            result$bounds, control, reporter=reporter
+        )
+        if (isTRUE(polish$accepted)) {
+            solution <- polish$evaluation$solution
+            result$solution <- solution
+            result$optimization <- polish$optimization
+        }
+        # Evaluations during the polish rewrite the checkpoint stage, so the
+        # final state is written again.
+        if (!polish$record$status %in% c(
+                'not_applicable', 'already_polished')) {
+            result$finish_checkpoint(
+                if (isTRUE(polish$accepted)) polish$evaluation else
+                    result$evaluate(result$optimization$par, need_score=TRUE),
+                result$optimization
+            )
+        }
+        outer_curvature$newton_polish <- polish$record
+        if (!is.null(polish$newton)) {
+            outer_curvature$predicted_decrease <-
+                polish$newton$predicted_decrease
+            outer_curvature$newton_step_max <- polish$newton$newton_step_max
+        }
+    }
+    result$evaluate <- NULL
+    result$finish_checkpoint <- NULL
     dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
     ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
     coefficient_names <- unlist(Map(function(parameter, assembly) {
@@ -5483,6 +5889,7 @@
             score_plan=result$score_plan,
             stochastic_score_plan=result$stochastic_score_plan,
             efs_warmup=result$efs_warmup,
+            outer_curvature=outer_curvature,
             qncv=if (qncv) list(
                 minimum_determinant=solution$qncv$minimum_determinant,
                 response_batch_size=solution$qncv$batch_size
@@ -5556,19 +5963,36 @@
                 if (qncv) {
                     paste(
                         '(streamed', control$inner_algorithm,
-                        'Fisher scoring, low-rank leave-out',
+                        paste0(
+                            .cdrgam_gaulss_inner_method(
+                                control$inner_algorithm
+                            ), ','
+                        ),
+                        'low-rank leave-out',
                         'updates, exact-score BFGS)'
                     )
-                } else if (identical(control$gradient_method, 'hybrid')) {
+                } else if (control$warmup %in% c('efs', 'stochastic')) {
                     paste(
                         '(streamed', control$inner_algorithm,
-                        'Fisher scoring, matrix-free stochastic',
+                        paste0(
+                            .cdrgam_gaulss_inner_method(
+                                control$inner_algorithm
+                            ), ','
+                        ),
+                        if (identical(control$warmup, 'efs')) {
+                            'extended Fellner-Schall'
+                        } else 'matrix-free stochastic',
                         'warm-up, exact-score BFGS refinement)'
                     )
                 } else {
                     paste(
                         '(streamed', control$inner_algorithm,
-                        'Fisher scoring, exact-score BFGS)'
+                        paste0(
+                            .cdrgam_gaulss_inner_method(
+                                control$inner_algorithm
+                            ), ','
+                        ),
+                        'exact-score BFGS)'
                     )
                 }
             )
@@ -5624,6 +6048,9 @@
     output
 }
 
+#' @param se_chunk_size Rows whose standard errors a sparse distributional fit
+#'   solves together. Each block holds a dense solution with one column per
+#'   row and one row per coefficient.
 #' @rdname predict.cdrgam
 #' @export
 predict.cdrgam_distributional_sparse <- function(
@@ -5633,6 +6060,7 @@ predict.cdrgam_distributional_sparse <- function(
         se.fit=FALSE,
         chunk_size=10000,
         unconditional=FALSE,
+        se_chunk_size=2000L,
         ...
 ) {
     type <- match.arg(type)
@@ -5667,14 +6095,10 @@ predict.cdrgam_distributional_sparse <- function(
             X %*% object$coefficients[range] + assembled$offset
         )
         if (isTRUE(se.fit)) {
-            selector <- Matrix::Matrix(
-                0, nrow=length(object$coefficients), ncol=nrow(X), sparse=TRUE
+            standard_errors[, parameter] <- .cdrgam_distributional_sparse_se(
+                object$sparse$factor, X, range, length(object$coefficients),
+                se_chunk_size
             )
-            selector[range, ] <- Matrix::t(X)
-            solved <- .cdr_factor_solve(object$sparse$factor, selector)
-            standard_errors[, parameter] <- sqrt(pmax(
-                0, Matrix::rowSums(X * Matrix::t(solved[range, , drop=FALSE]))
-            ))
         }
     }
     fit <- links
@@ -5689,6 +6113,24 @@ predict.cdrgam_distributional_sparse <- function(
     list(fit=fit, se.fit=standard_errors)
 }
 
+# Standard errors of one parameter's linear predictor, x' H^-1 x for each
+# row x of X, whose columns are the coefficients in `range` of `total`. The
+# rows are solved in blocks of `chunk_size`, so the dense solution never
+# holds more than total x chunk_size values.
+.cdrgam_distributional_sparse_se <- function(factor, X, range, total, chunk_size) {
+    chunk_size <- max(1L, as.integer(chunk_size))
+    output <- numeric(nrow(X))
+    for (start in seq.int(1L, nrow(X), by=chunk_size)) {
+        rows <- start:min(nrow(X), start + chunk_size - 1L)
+        block <- X[rows, , drop=FALSE]
+        rhs <- matrix(0, total, length(rows))
+        rhs[range, ] <- as.matrix(Matrix::t(block))
+        solved <- as.matrix(.cdr_factor_solve(factor, rhs))[range, , drop=FALSE]
+        output[rows] <- sqrt(pmax(0, Matrix::rowSums(block * t(solved))))
+    }
+    output
+}
+
 #' @export
 logLik.cdrgam_distributional_sparse <- function(object, ...) {
     value <- object$loglik
@@ -5698,6 +6140,21 @@ logLik.cdrgam_distributional_sparse <- function(object, ...) {
     value
 }
 
+# Whether summary() may form the dense p x p covariance of a sparse
+# distributional fit. An explicit cdrgam.max_vcov_elements bounds p^2.
+# Otherwise the summary holds about four dense p x p matrices, and they must
+# fit in half of the available memory; without a memory reading, the bound
+# is 2e8 elements.
+.cdrgam_summary_vcov_allowed <- function(dimension) {
+    limit <- getOption('cdrgam.max_vcov_elements')
+    if (!is.null(limit)) return(dimension^2 <= limit)
+    available <- .cdrgam_memory_availability()$available_bytes
+    if (length(available) != 1L || !is.finite(available)) {
+        return(dimension^2 <= 2e8)
+    }
+    4 * 8 * dimension^2 <= 0.5 * available
+}
+
 #' @export
 summary.cdrgam_distributional_sparse <- function(
         object, dispersion=NULL, freq=FALSE, re.test=TRUE,
@@ -5705,10 +6162,11 @@ summary.cdrgam_distributional_sparse <- function(
 ) {
     shim <- object
     dimension <- length(object$coefficients)
-    if (dimension^2 > getOption('cdrgam.max_vcov_elements', 2e8)) {
+    if (!.cdrgam_summary_vcov_allowed(dimension)) {
         stop(
-            'The summary covariance exceeds cdrgam.max_vcov_elements; ',
-            'increase the option or request selected inference with estimate_irf()'
+            'The summary covariance of ', dimension, ' coefficients needs ',
+            'more memory than is available; set cdrgam.max_vcov_elements to ',
+            'allow it or request selected inference with estimate_irf()'
         )
     }
     shim$Vp <- as.matrix(.cdr_factor_solve(
@@ -5725,5 +6183,818 @@ summary.cdrgam_distributional_sparse <- function(
         re.test=re.test,
         all.coefficients=all.coefficients,
         ...
+    )
+}
+
+# Choose a starting point whose inner solve is accepted. When the first solve
+# at `parameters` is rejected, try the best earlier accepted point, then
+# heavier smoothing (larger log smoothing parameters), which strengthens the
+# penalty and improves conditioning of the inner problem. Stop with every
+# rejection reason when no candidate is accepted.
+.cdrgam_gaulss_recover_start <- function(parameters, evaluate, upper,
+        best_parameters=NULL, shifts=c(2, 4, 8), reporter=NULL) {
+    accepted <- function(value) {
+        !is.null(value$solution) && length(value$criterion) == 1L &&
+            is.finite(value$criterion)
+    }
+    first <- evaluate(parameters)
+    if (accepted(first)) return(parameters)
+    reasons <- paste0('start: ', first$invalid_reason)
+    candidates <- list()
+    if (!is.null(best_parameters) &&
+            length(best_parameters) == length(parameters) &&
+            all(is.finite(best_parameters)) &&
+            !identical(as.numeric(best_parameters), as.numeric(parameters))) {
+        candidates[['best earlier point']] <- as.numeric(best_parameters)
+    }
+    for (shift in shifts) {
+        candidates[[paste0('smoothing +', shift)]] <-
+            pmin(parameters + shift, upper)
+    }
+    for (label in names(candidates)) {
+        candidate <- candidates[[label]]
+        value <- evaluate(candidate)
+        ok <- accepted(value)
+        if (!is.null(reporter)) reporter$emit(
+            1L,
+            'outer start recovery',
+            candidate=label,
+            accepted=ok
+        )
+        if (ok) return(candidate)
+        reasons <- c(reasons, paste0(label, ': ', value$invalid_reason))
+    }
+    stop(
+        'No starting smoothing parameters gave an accepted inner solve. ',
+        paste(reasons, collapse=' | '),
+        call.=FALSE
+    )
+}
+
+# Returns tr(A^{-1} dH_k) for the gaulss likelihood Hessian directions without
+# forming dH_k. Each dH_k has blocks X_l' diag(u_k) X_l, X_l' diag(v_k) X_s,
+# and X_s' diag(w_k) X_s, so with Z = A^{-1}
+#   tr(Z dH_k) = sum_i u_ki a_i + 2 v_ki c_i + w_ki s_i,
+# where a_i = x_li' Z_ll x_li, c_i = x_li' Z_ls x_si, and s_i = x_si' Z_ss x_si.
+# The row forms need Z only on each row chunk's column support. Columns used
+# by several chunks are solved once and kept; the others are solved with
+# their chunk, so the kernel needs about one solve per coefficient and one
+# pass over the data for all directions. Returns NULL when the kept columns
+# would exceed `cache_limit_bytes`.
+.cdrgam_gaulss_likelihood_traces <- function(
+        assemblies, solution, factor, coefficient_derivatives, b,
+        cache_limit_bytes=NULL
+) {
+    dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
+    location_dimension <- dimensions[['location']]
+    dimension <- sum(dimensions)
+    coefficient_derivatives <- as.matrix(coefficient_derivatives)
+    if (nrow(coefficient_derivatives) != dimension) {
+        stop('Coefficient derivatives do not match the joint sparse system')
+    }
+    observation_count <- assemblies$location$observation_count
+    chunk_size <- min(
+        observation_count,
+        assemblies$location$crossprod_chunk_size,
+        assemblies$scale$crossprod_chunk_size
+    )
+    starts <- seq.int(1L, observation_count, by=chunk_size)
+    chunk_rows <- function(start) {
+        start:min(observation_count, start + chunk_size - 1L)
+    }
+    chunk_design <- function(rows) lapply(assemblies, function(assembly) {
+        methods::as(
+            .cdrgam_sparse_design_chunk(assembly, rows), 'CsparseMatrix'
+        )
+    })
+    used_columns <- function(X) which(diff(X@p) > 0L)
+    supports <- lapply(starts, function(start) {
+        X <- chunk_design(chunk_rows(start))
+        c(used_columns(X$location),
+            location_dimension + used_columns(X$scale))
+    })
+    frequency <- tabulate(unlist(supports, use.names=FALSE), nbins=dimension)
+    shared <- which(frequency > 1L)
+    limit <- if (is.null(cache_limit_bytes)) {
+        memory <- .cdrgam_memory_availability()
+        if (is.finite(memory$available_bytes)) {
+            0.25 * memory$available_bytes
+        } else 2^31
+    } else cache_limit_bytes
+    if (8 * as.double(dimension) * length(shared) > limit) return(NULL)
+    unit <- function(columns) Matrix::sparseMatrix(
+        i=columns, j=seq_along(columns), x=1,
+        dims=c(dimension, length(columns))
+    )
+    shared_inverse <- if (length(shared)) {
+        as.matrix(.cdr_factor_solve(factor, unit(shared)))
+    } else matrix(0, dimension, 0L)
+
+    ranges <- list(
+        location=seq_len(location_dimension),
+        scale=location_dimension + seq_len(dimensions[['scale']])
+    )
+    location_directions <- coefficient_derivatives[
+        ranges$location, , drop=FALSE
+    ]
+    scale_directions <- coefficient_derivatives[ranges$scale, , drop=FALSE]
+    q <- exp(solution$linear_predictors[, 'scale'])
+    sigma <- b + q
+    residual <- solution$residuals
+    weights <- solution$prior_weights
+    traces <- numeric(ncol(coefficient_derivatives))
+    for (index in seq_along(starts)) {
+        rows <- chunk_rows(starts[[index]])
+        support <- supports[[index]]
+        if (!length(support)) next
+        X <- chunk_design(rows)
+        kept <- frequency[support] > 1L
+        inverse <- matrix(0, length(support), length(support))
+        if (any(kept)) {
+            inverse[, kept] <- shared_inverse[
+                support, match(support[kept], shared), drop=FALSE
+            ]
+        }
+        if (any(!kept)) {
+            inverse[, !kept] <- as.matrix(
+                .cdr_factor_solve(factor, unit(support[!kept]))
+            )[support, , drop=FALSE]
+        }
+        is_location <- support <= location_dimension
+        X_location <- as.matrix(X$location[, support[is_location], drop=FALSE])
+        X_scale <- as.matrix(X$scale[
+            , support[!is_location] - location_dimension, drop=FALSE
+        ])
+        a <- rowSums(
+            (X_location %*% inverse[is_location, is_location, drop=FALSE]) *
+                X_location
+        )
+        c_form <- rowSums(
+            (X_location %*% inverse[is_location, !is_location, drop=FALSE]) *
+                X_scale
+        )
+        s <- rowSums(
+            (X_scale %*% inverse[!is_location, !is_location, drop=FALSE]) *
+                X_scale
+        )
+        d_location <- as.matrix(X$location %*% location_directions)
+        d_scale <- as.matrix(X$scale %*% scale_directions)
+        q_rows <- q[rows]
+        sigma_rows <- sigma[rows]
+        residual_rows <- residual[rows]
+        weight_rows <- weights[rows]
+        location_scale_weight <- -2 * weight_rows * q_rows / sigma_rows^3
+        cross_scale_weight <- 2 * weight_rows * (
+            q_rows * residual_rows / sigma_rows^3 -
+                3 * q_rows^2 * residual_rows / sigma_rows^4
+        )
+        scale_residual_weight <- weight_rows * (
+            -2 * q_rows * residual_rows / sigma_rows^3 +
+                6 * q_rows^2 * residual_rows / sigma_rows^4
+        )
+        scale_q_weight <- weight_rows * (
+            1 / sigma_rows - 3 * q_rows / sigma_rows^2 -
+                residual_rows^2 / sigma_rows^3 +
+                2 * q_rows^2 / sigma_rows^3 +
+                9 * q_rows * residual_rows^2 / sigma_rows^4 -
+                12 * q_rows^2 * residual_rows^2 / sigma_rows^5
+        )
+        # Per-row weights of the three blocks for every direction; a vector
+        # times a matrix recycles down each column.
+        location_weight <- location_scale_weight * d_scale
+        cross_weight <- location_scale_weight * d_location +
+            cross_scale_weight * d_scale
+        scale_weight <- -scale_residual_weight * d_location +
+            scale_q_weight * q_rows * d_scale
+        traces <- traces + as.numeric(
+            crossprod(a, location_weight) +
+                2 * crossprod(c_form, cross_weight) +
+                crossprod(s, scale_weight)
+        )
+    }
+    attr(traces, 'kept_columns') <- length(shared)
+    traces
+}
+
+# Names the inner coefficient method of a sparse gaulss algorithm for solver
+# labels. The joint algorithm follows Fisher scoring with direct Newton steps
+# on the observed Hessian; the others use Fisher scoring only.
+.cdrgam_gaulss_inner_method <- function(algorithm) {
+    if (identical(algorithm, 'joint')) {
+        'Fisher scoring with Newton steps'
+    } else 'Fisher scoring'
+}
+
+# Partial derivatives of the gaulss negative log-likelihood per observation,
+#   f(mu, eta) = w * (log(sigma) + r^2 / (2 * sigma^2)),
+#   r = y - mu, sigma = b + exp(eta),
+# with `m` derivatives in mu and `n` in eta. Every eta derivative of sigma is
+# q = exp(eta), so the eta derivatives of h(sigma) are
+#   sum_k S(n, k) h^(k)(sigma) q^k
+# with S the Stirling numbers of the second kind. The mu derivatives of
+# r^2 / 2 are -r, 1, and then 0.
+.cdrgam_gaulss_row_derivative <- function(m, n, residual, q, b, weights) {
+    sigma <- b + q
+    stirling <- list(1, c(1, 1), c(1, 3, 1), c(1, 7, 6, 1))
+    composed <- function(derivative) {
+        if (n == 0L) return(derivative(0L))
+        Reduce(`+`, lapply(seq_len(n), function(k) {
+            stirling[[n]][[k]] * derivative(k) * q^k
+        }))
+    }
+    log_sigma <- function(k) {
+        if (k == 0L) log(sigma) else (-1)^(k - 1L) * factorial(k - 1L) / sigma^k
+    }
+    inverse_square <- function(k) {
+        (-1)^k * factorial(k + 1L) / sigma^(k + 2L)
+    }
+    residual_factor <- switch(
+        as.character(m), '0'=residual^2 / 2, '1'=-residual, '2'=1, 0
+    )
+    value <- residual_factor * composed(inverse_square)
+    if (m == 0L) value <- value + composed(log_sigma)
+    weights * value
+}
+
+# The exact Hessian of the -2 LAML criterion
+#   V(rho) = -2 l(beta) + beta' S beta + log|H| - log|S|_+
+# with respect to log smoothing parameters rho, for a gaulss solution at
+# smoothing parameters `sp`. This dense reference forms full design and
+# inverse matrices, so it is for small problems and tests. With
+# D_k = lambda_k S_k, Z = H^-1, beta_k = -Z D_k beta, and L(v) the change of
+# the likelihood Hessian along a coefficient change v,
+#   dH_k = D_k + L(beta_k),
+#   beta_jk = -Z (dH_j beta_k + D_k beta_j + delta_jk D_k beta),
+#   d2H_jk = delta_jk D_k + L(beta_jk) + L2(beta_j, beta_k),
+#   V_jk = delta_jk beta' D_k beta + 2 beta_j' D_k beta
+#        + tr(Z d2H_jk) - tr(Z dH_j Z dH_k) - P_jk,
+# where L2 is the second-order change of the likelihood Hessian and P the
+# Hessian of log|S|_+.
+.cdrgam_gaulss_outer_hessian_reference <- function(
+        assemblies, solution, sp, family
+) {
+    b <- .cdrgam_gaulss_b(family)
+    dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
+    ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
+    rows <- seq_len(assemblies$location$observation_count)
+    designs <- lapply(assemblies, function(assembly) {
+        as.matrix(.cdrgam_sparse_design_chunk(assembly, rows))
+    })
+    residual <- solution$residuals
+    q <- exp(solution$linear_predictors[, 'scale'])
+    weights <- solution$prior_weights
+    derivative <- function(m, n) {
+        .cdrgam_gaulss_row_derivative(m, n, residual, q, b, weights)
+    }
+    parameters <- c('location', 'scale')
+    # Row weights of a likelihood Hessian whose (a, b) block has per-row
+    # weight `weight(a, b)`, assembled as a dense joint matrix.
+    assemble <- function(weight) {
+        blocks <- lapply(parameters, function(a) lapply(parameters, function(c) {
+            crossprod(designs[[a]], weight(a, c) * designs[[c]])
+        }))
+        rbind(
+            cbind(blocks[[1L]][[1L]], blocks[[1L]][[2L]]),
+            cbind(blocks[[2L]][[1L]], blocks[[2L]][[2L]])
+        )
+    }
+    order <- function(...) {
+        labels <- c(...)
+        c(sum(labels == 'location'), sum(labels == 'scale'))
+    }
+    row_derivative <- function(...) {
+        counts <- order(...)
+        derivative(counts[[1L]], counts[[2L]])
+    }
+    predictor_change <- function(v) lapply(stats::setNames(parameters,
+        parameters), function(a) as.numeric(designs[[a]] %*% v[ranges[[a]]]))
+    first_change <- function(v) {
+        change <- predictor_change(v)
+        assemble(function(a, c) {
+            row_derivative(a, c, 'location') * change$location +
+                row_derivative(a, c, 'scale') * change$scale
+        })
+    }
+    second_change <- function(u, v) {
+        left <- predictor_change(u)
+        right <- predictor_change(v)
+        assemble(function(a, c) {
+            total <- 0
+            for (d in parameters) for (e in parameters) {
+                total <- total + row_derivative(a, c, d, e) *
+                    left[[d]] * right[[e]]
+            }
+            total
+        })
+    }
+    counts <- vapply(assemblies, function(assembly) {
+        length(assembly$penalty_components)
+    }, integer(1))
+    tasks <- unlist(lapply(names(assemblies), function(parameter) {
+        lapply(seq_len(counts[[parameter]]), function(index) {
+            list(parameter=parameter, index=index)
+        })
+    }), recursive=FALSE)
+    count <- length(tasks)
+    penalties <- lapply(seq_len(count), function(k) {
+        as.matrix(.cdrgam_distributional_global_penalty(
+            assemblies, ranges, tasks[[k]]$parameter, tasks[[k]]$index, sp[[k]]
+        ))
+    })
+    likelihood <- assemble(function(a, c) row_derivative(a, c))
+    hessian <- likelihood + Reduce(`+`, penalties)
+    inverse <- solve(hessian)
+    beta <- solution$coefficients
+    betas <- lapply(penalties, function(D) -as.numeric(inverse %*% (D %*% beta)))
+    first <- lapply(seq_len(count), function(k) {
+        penalties[[k]] + first_change(betas[[k]])
+    })
+    products <- lapply(first, function(dH) inverse %*% dH)
+    penalty_hessian <- matrix(0, count, count)
+    offset <- 0L
+    for (parameter in names(assemblies)) {
+        indices <- offset + seq_len(counts[[parameter]])
+        penalty_hessian[indices, indices] <- .sparse_penalty_logdet_derivatives(
+            assemblies[[parameter]]$blocks, sp[indices], counts[[parameter]]
+        )$hessian
+        offset <- offset + counts[[parameter]]
+    }
+    output <- matrix(0, count, count)
+    for (j in seq_len(count)) for (k in seq_len(j)) {
+        diagonal <- j == k
+        beta_jk <- -as.numeric(inverse %*% (
+            first[[j]] %*% betas[[k]] + penalties[[k]] %*% betas[[j]] +
+                (if (diagonal) penalties[[k]] %*% beta else 0)
+        ))
+        second <- first_change(beta_jk) + second_change(betas[[j]], betas[[k]])
+        if (diagonal) second <- second + penalties[[k]]
+        value <- (if (diagonal) sum(beta * (penalties[[k]] %*% beta)) else 0) +
+            2 * sum(betas[[j]] * (penalties[[k]] %*% beta)) +
+            sum(inverse * second) - sum(products[[j]] * t(products[[k]])) -
+            penalty_hessian[j, k]
+        output[j, k] <- output[k, j] <- value
+    }
+    output
+}
+
+# The exact Hessian of the -2 LAML criterion of a gaulss solution, as
+# `.cdrgam_gaulss_outer_hessian_reference()` defines it, without dense
+# designs. It forms the dense inverse Z = H^-1, which needs 8 p^2 bytes.
+#   - The third- and fourth-order terms tr(Z L(v)) and tr(Z L2(u, v)) are
+#     sums over rows of the likelihood derivatives times the row leverages
+#     x_a' Z_ab x_b, so each costs O(n) once the leverages are known.
+#   - tr(Z L(beta_jk)) needs no second coefficient derivatives:
+#     it is t' beta_jk = -(Z t)' (dH_j beta_k + D_k beta_j + delta_jk D_k beta)
+#     for the fixed vector t with t' v = tr(Z L(v)).
+#   - tr(Z dH_j Z dH_k) = sum((Z dH_j) * t(Z dH_k)) is accumulated over row
+#     blocks R as sum((Z[R, ] dH_j) * (dH_k[R, ] Z)), so no dense p x p
+#     product is stored. Blocks are spread over `workers` forked processes.
+.cdrgam_gaulss_outer_hessian <- function(
+        assemblies, solution, sp, family, workers=1L, block_rows=128L,
+        row_chunk=2048L, trace_method=c('auto', 'dense', 'blocked'),
+        memory_bytes=NULL, blas_threads=workers, device=NULL
+) {
+    b <- .cdrgam_gaulss_b(family)
+    dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
+    p <- sum(dimensions)
+    ranges <- split(seq_len(p), rep(names(dimensions), dimensions))
+    parameters <- c('location', 'scale')
+    observations <- assemblies$location$observation_count
+    counts <- vapply(assemblies, function(assembly) {
+        length(assembly$penalty_components)
+    }, integer(1))
+    tasks <- unlist(lapply(names(assemblies), function(parameter) {
+        lapply(seq_len(counts[[parameter]]), function(index) {
+            list(parameter=parameter, index=index)
+        })
+    }), recursive=FALSE)
+    count <- length(tasks)
+    penalties <- lapply(seq_len(count), function(k) {
+        methods::as(.cdrgam_distributional_global_penalty(
+            assemblies, ranges, tasks[[k]]$parameter, tasks[[k]]$index,
+            sp[[k]]
+        ), 'generalMatrix')
+    })
+    beta <- solution$coefficients
+    clock <- proc.time()[['elapsed']]
+    timings <- numeric()
+    lap <- function(stage) {
+        now <- proc.time()[['elapsed']]
+        timings[[stage]] <<- now - clock
+        clock <<- now
+    }
+    inverse <- as.matrix(Matrix::solve(solution$factor, Matrix::Diagonal(p)))
+    inverse <- (inverse + t(inverse)) / 2
+    penalty_beta <- sapply(penalties, function(D) as.numeric(D %*% beta))
+    betas <- -inverse %*% penalty_beta
+    lap('inverse')
+    residual <- solution$residuals
+    q <- exp(solution$linear_predictors[, 'scale'])
+    weights <- solution$prior_weights
+    derivative <- function(rows, ...) {
+        labels <- c(...)
+        .cdrgam_gaulss_row_derivative(
+            sum(labels == 'location'), sum(labels == 'scale'),
+            residual[rows], q[rows], b, weights[rows]
+        )
+    }
+    pairs <- list(c('location', 'location'), c('location', 'scale'),
+        c('scale', 'scale'))
+    multiplicity <- c(1, 2, 1)
+    # Per row: g_c = sum_ab m_ab lev_ab f_abc and g_cd likewise, so that
+    # tr(Z L(v)) = sum_i sum_c g_c dEta_c(v) and
+    # tr(Z L2(u, v)) = sum_i sum_cd g_cd dEta_c(u) dEta_d(v).
+    chunk_terms <- function(rows) {
+        X <- lapply(stats::setNames(parameters, parameters), function(a) {
+            .cdrgam_sparse_design_chunk(assemblies[[a]], rows)
+        })
+        changes <- lapply(X, function(design) NULL)
+        for (a in parameters) {
+            changes[[a]] <- as.matrix(X[[a]] %*% betas[ranges[[a]], ,
+                drop=FALSE])
+        }
+        first <- list(location=0, scale=0)
+        second <- list(ll=0, ls=0, ss=0)
+        for (index in seq_along(pairs)) {
+            pair <- pairs[[index]]
+            left <- as.matrix(X[[pair[[1L]]]] %*%
+                inverse[ranges[[pair[[1L]]]], ranges[[pair[[2L]]]]])
+            scaled <- multiplicity[[index]] *
+                rowSums(left * as.matrix(X[[pair[[2L]]]]))
+            for (c in parameters) {
+                first[[c]] <- first[[c]] + scaled * derivative(rows, pair, c)
+            }
+            second$ll <- second$ll +
+                scaled * derivative(rows, pair, 'location', 'location')
+            second$ls <- second$ls +
+                scaled * derivative(rows, pair, 'location', 'scale')
+            second$ss <- second$ss +
+                scaled * derivative(rows, pair, 'scale', 'scale')
+        }
+        trace <- numeric(p)
+        for (a in parameters) {
+            trace[ranges[[a]]] <- as.numeric(Matrix::crossprod(X[[a]], first[[a]]))
+        }
+        list(rows=rows, changes=changes, second=second, trace=trace)
+    }
+    chunks <- split(seq_len(observations),
+        ceiling(seq_len(observations) / row_chunk))
+    chunk_workers <- max(1L, min(as.integer(workers), length(chunks)))
+    results <- if (chunk_workers > 1L && .Platform$OS.type != 'windows') {
+        parallel::mclapply(chunks, function(rows) {
+            .cdrgam_with_blas_threads(1L, chunk_terms(rows))
+        }, mc.cores=chunk_workers)
+    } else lapply(chunks, chunk_terms)
+    failed <- vapply(results, function(result) !is.list(result), logical(1))
+    if (any(failed)) {
+        stop('Outer Hessian row chunk failed: ',
+            paste(as.character(results[failed][[1L]]), collapse=' '))
+    }
+    second_weight <- lapply(c(ll='ll', ls='ls', ss='ss'), function(name) {
+        unlist(lapply(results, function(result) result$second[[name]]),
+            use.names=FALSE)
+    })
+    changes <- lapply(stats::setNames(parameters, parameters), function(a) {
+        do.call(rbind, lapply(results, function(result) result$changes[[a]]))
+    })
+    trace_vector <- Reduce(`+`, lapply(results, `[[`, 'trace'))
+    rm(results)
+    lap('row_terms')
+    adjoint <- as.numeric(inverse %*% trace_vector)
+    likelihood <- .cdrgam_gaulss_sparse_hessian_directions(
+        assemblies, solution, betas, b, workers=workers
+    )
+    first <- lapply(seq_len(count), function(k) {
+        Matrix::forceSymmetric(penalties[[k]] + likelihood[[k]], uplo='U')
+    })
+    rm(likelihood)
+    lap('likelihood_directions')
+    first_adjoint <- sapply(first, function(dH) as.numeric(dH %*% adjoint))
+    penalty_adjoint <- sapply(penalties, function(D) as.numeric(D %*% adjoint))
+    # tr(Z dH_j Z dH_k). The dense path forms every G_j = Z dH_j with BLAS
+    # and takes all traces as one product of the vectorized G_j and G_k';
+    # it needs 8 p^2 (2 K + 1) bytes. The blocked path accumulates
+    # sum((Z[R, ] dH_j) * (dH_k[R, ] Z)) over row blocks R in less memory.
+    trace_method <- match.arg(trace_method, c('auto', 'dense', 'blocked'))
+    dense_bytes <- 8 * p^2 * (2 * count + 1)
+    if (identical(trace_method, 'auto')) {
+        if (is.null(memory_bytes)) {
+            memory_bytes <- .cdrgam_memory_availability()$available_bytes
+        }
+        trace_method <- if (is.finite(memory_bytes) &&
+                dense_bytes <= 0.5 * memory_bytes) 'dense' else 'blocked'
+    }
+    # The dense CPU path is faster than the CUDA kernel whenever it fits in
+    # memory: at 7,002 coefficients and 24 smoothing parameters the dense
+    # traces took 93 s on 8 cores and the CUDA traces about 450 s on an
+    # A100. CUDA replaces only the blocked path, unless requested
+    # explicitly. On CUDA the traces cost about 4 nnz(dH) p per matrix for
+    # the blocks and 2 K^2 p^2 for their Gram, and need Z and one block pair
+    # on the device.
+    requested_device <- if (is.null(device)) .cdr_device_option() else device
+    if (identical(trace_method, 'blocked') ||
+            identical(requested_device, 'cuda')) {
+        nonzeros <- sum(vapply(first, function(dH) {
+            length(methods::as(methods::as(dH, 'generalMatrix'),
+                'CsparseMatrix')@x)
+        }, numeric(1)))
+        trace_flops <- 4 * nonzeros * p + 2 * count^2 * p^2
+        trace_device <- .cdr_device_select(
+            trace_flops, 8 * p^2 + 2 * count * 16 * p * 8 +
+                .cdr_torch_sparse_bytes(max(nonzeros / count)),
+            device=device, stage='outer_hessian_traces'
+        )
+        if (identical(trace_device, 'cuda')) trace_method <- 'cuda'
+    }
+    pair_traces <- if (identical(trace_method, 'cuda')) {
+        free <- .cdr_cuda_free_bytes()
+        if (!is.finite(free)) free <- 0
+        .cdr_pair_traces_cuda(
+            inverse, first, budget_bytes=0.85 * free
+        )$traces
+    } else if (identical(trace_method, 'dense')) {
+        .cdrgam_with_blas_threads(blas_threads, {
+            products <- matrix(0, p * p, count)
+            transposed <- matrix(0, p * p, count)
+            for (k in seq_len(count)) {
+                product <- inverse %*% as.matrix(first[[k]])
+                products[, k] <- product
+                transposed[, k] <- t(product)
+            }
+            rm(product)
+            traces <- crossprod(products, transposed)
+            (traces + t(traces)) / 2
+        })
+    } else {
+        first <- lapply(first, function(dH) methods::as(dH, 'generalMatrix'))
+        blocks <- split(seq_len(p), ceiling(seq_len(p) / block_rows))
+        block_gram <- function(block) {
+            left <- lapply(first, function(dH) {
+                as.matrix(inverse[block, , drop=FALSE] %*% dH)
+            })
+            right <- lapply(first, function(dH) {
+                as.matrix(dH[block, , drop=FALSE] %*% inverse)
+            })
+            crossprod(
+                sapply(left, as.numeric), sapply(right, as.numeric)
+            )
+        }
+        trace_workers <- max(1L, min(as.integer(workers), length(blocks)))
+        groups <- split(seq_along(blocks), rep_len(seq_len(trace_workers),
+            length(blocks)))
+        run_group <- function(group) {
+            Reduce(`+`, lapply(blocks[group], block_gram))
+        }
+        parts <- if (trace_workers > 1L && .Platform$OS.type != 'windows') {
+            parallel::mclapply(groups, run_group, mc.cores=trace_workers,
+                mc.preschedule=FALSE)
+        } else lapply(groups, run_group)
+        failed <- vapply(parts, function(part) !is.matrix(part), logical(1))
+        if (any(failed)) {
+            stop('Outer Hessian trace block failed: ',
+                paste(vapply(parts[failed], function(part) {
+                    paste(as.character(part), collapse=' ')
+                }, character(1)), collapse='; '))
+        }
+        traces <- Reduce(`+`, parts)
+        (traces + t(traces)) / 2
+    }
+    lap('pair_traces')
+    penalty_hessian <- matrix(0, count, count)
+    offset <- 0L
+    for (parameter in names(assemblies)) {
+        indices <- offset + seq_len(counts[[parameter]])
+        penalty_hessian[indices, indices] <-
+            .sparse_penalty_logdet_derivatives(
+                assemblies[[parameter]]$blocks, sp[indices],
+                counts[[parameter]]
+            )$hessian
+        offset <- offset + counts[[parameter]]
+    }
+    # tr(Z D) from the nonzeros of D, without a sparse-by-dense product.
+    penalty_traces <- vapply(penalties, function(D) {
+        D <- methods::as(D, 'CsparseMatrix')
+        columns <- rep.int(seq_len(ncol(D)), diff(D@p))
+        sum(D@x * inverse[cbind(D@i + 1L, columns)])
+    }, numeric(1))
+    penalty_quadratic <- colSums(penalty_beta * beta)
+    cross_quadratic <- crossprod(betas, penalty_beta)
+    output <- matrix(0, count, count)
+    for (j in seq_len(count)) for (k in seq_len(j)) {
+        diagonal <- j == k
+        coupled <- -(sum(first_adjoint[, j] * betas[, k]) +
+            sum(penalty_adjoint[, k] * betas[, j]) +
+            (if (diagonal) sum(penalty_adjoint[, k] * beta) else 0))
+        second_order <- sum(
+            second_weight$ll * changes$location[, j] * changes$location[, k] +
+                second_weight$ls * (changes$location[, j] * changes$scale[, k] +
+                    changes$scale[, j] * changes$location[, k]) +
+                second_weight$ss * changes$scale[, j] * changes$scale[, k]
+        )
+        value <- (if (diagonal) penalty_quadratic[[k]] + penalty_traces[[k]]
+                else 0) +
+            2 * cross_quadratic[j, k] + coupled + second_order -
+            pair_traces[j, k] - penalty_hessian[j, k]
+        output[j, k] <- output[k, j] <- value
+    }
+    lap('assembly')
+    attr(output, 'trace_method') <- trace_method
+    attr(output, 'timings') <- timings
+    output
+}
+
+# Takes one safeguarded Newton step on the free log smoothing parameters
+# with the exact outer Hessian computed at the BFGS endpoint, so a fit that
+# met the relative stop rule in a flat valley still reaches the quadratic
+# optimum. Parameters on a boundary or with negligible curvature stay fixed.
+# The step is halved until the criterion decreases and is kept only then.
+# After an accepted step the Hessian is not recomputed: the predicted
+# decrease reported afterwards uses the new gradient with the endpoint
+# Hessian, which `hessian_point` records.
+.cdrgam_gaulss_newton_polish <- function(
+        evaluate, curvature, optimization, bounds, control, reporter=NULL
+) {
+    if (isTRUE(optimization$newton_polished)) {
+        return(list(accepted=FALSE, record=list(status='already_polished')))
+    }
+    log_sp <- as.numeric(optimization$par)
+    hessian <- unname(curvature$hessian)
+    gradient <- as.numeric(optimization$gradient)
+    if (!length(log_sp) || length(gradient) != length(log_sp) ||
+            !isTRUE(curvature$positive_definite)) {
+        return(list(accepted=FALSE, record=list(status='not_applicable')))
+    }
+    rtol <- control$optimizer_relative_tolerance
+    tolerance <- if (is.null(rtol)) 1e-3 else {
+        max(1e-3, rtol * abs(optimization$value))
+    }
+    lower <- rep_len(as.numeric(bounds$lower), length(log_sp))
+    upper <- rep_len(as.numeric(bounds$upper), length(log_sp))
+    refinement <- .sparse_newton_refinement(
+        objective=function(parameters) evaluate(parameters)$criterion,
+        curvature=function(parameters) list(
+            gradient=gradient, hessian=hessian
+        ),
+        log_sp=log_sp,
+        value=optimization$value,
+        lower=lower,
+        upper=upper,
+        boundary=function(hessian, log_sp) .sparse_outer_hessian_boundary(
+            hessian, log_sp, curvature_tolerance=0.05, log_sp_threshold=8
+        ),
+        max_steps=1L,
+        tolerance=tolerance,
+        reporter=reporter
+    )
+    record <- list(
+        status=if (refinement$improved) 'accepted' else refinement$status,
+        tolerance=tolerance,
+        criterion_before=optimization$value,
+        criterion_after=refinement$value,
+        hessian_point='endpoint'
+    )
+    if (!refinement$improved) return(list(accepted=FALSE, record=record))
+    evaluation <- evaluate(refinement$log_sp, need_score=TRUE)
+    if (is.null(evaluation$solution) ||
+            !(evaluation$criterion < optimization$value)) {
+        record$status <- 'rejected_on_reevaluation'
+        return(list(accepted=FALSE, record=record))
+    }
+    updated <- optimization
+    updated$newton_polished <- TRUE
+    updated$par <- refinement$log_sp
+    updated$value <- evaluation$criterion
+    updated$gradient <- as.numeric(evaluation$score)
+    projected <- updated$gradient
+    projected[updated$par <= lower + 1e-10 & projected > 0] <- 0
+    projected[updated$par >= upper - 1e-10 & projected < 0] <- 0
+    updated$projected_gradient <- projected
+    if (is.numeric(updated$gradient_tolerance) &&
+            max(abs(projected)) <= updated$gradient_tolerance &&
+            !identical(updated$convergence, 0L)) {
+        updated$convergence <- 0L
+        updated$message <- paste0(
+            updated$message, '; Newton polish reached the outer tolerance'
+        )
+    }
+    record$criterion_after <- evaluation$criterion
+    record$step_max <- max(abs(updated$par - log_sp))
+    boundary <- .sparse_outer_hessian_boundary(
+        hessian, updated$par, curvature_tolerance=0.05, log_sp_threshold=8
+    )
+    interior <- setdiff(seq_along(log_sp), boundary)
+    newton <- if (length(interior)) .sparse_newton_summary(
+        hessian[interior, interior, drop=FALSE], updated$gradient[interior],
+        updated$value
+    )
+    if (!is.null(reporter)) reporter$emit(
+        1L, event='Newton polish accepted',
+        decrease=format(optimization$value - evaluation$criterion, digits=5),
+        predicted_decrease=if (is.null(newton)) 'none' else {
+            format(newton$predicted_decrease, digits=5)
+        }
+    )
+    list(accepted=TRUE, evaluation=evaluation, optimization=updated,
+        newton=newton, record=record)
+}
+
+# The exact outer Hessian at the reported REML optimum of a sparse gaulss
+# fit, with the curvature summary that Gaussian sparse fits record:
+# positive definiteness over the smoothing parameters not at a boundary, the
+# Newton step's predicted decrease of the -2 REML criterion, and directions
+# of negative curvature. `control$outer_hessian` is `auto`, which skips the
+# Hessian when its dense inverse and trace blocks would need more than half
+# of the available memory, `always`, or `never`.
+.cdrgam_gaulss_outer_curvature <- function(
+        assemblies, solution, family, optimization, control, reporter=NULL,
+        memory_bytes=NULL, block_rows=128L
+) {
+    requested <- control$outer_hessian
+    if (is.null(requested)) requested <- 'auto'
+    if (identical(requested, 'never')) return(list(status='not_requested'))
+    p <- sum(vapply(assemblies, `[[`, integer(1), 'dimension'))
+    count <- sum(vapply(assemblies, function(assembly) {
+        length(assembly$penalty_components)
+    }, integer(1)))
+    workers <- max(1L, as.integer(control$cores))
+    required_bytes <- 8 * p^2 + workers * 2 * count * block_rows * p * 8
+    if (is.null(memory_bytes)) {
+        memory_bytes <- .cdrgam_memory_availability()$available_bytes
+    }
+    if (identical(requested, 'auto') && length(memory_bytes) == 1L &&
+            is.finite(memory_bytes) && required_bytes > 0.5 * memory_bytes) {
+        return(list(status='skipped_memory', required_bytes=required_bytes,
+            available_bytes=memory_bytes))
+    }
+    if (!is.null(reporter)) reporter$phase(
+        'exact outer Hessian', smoothing_parameters=count, dimension=p,
+        required_megabytes=format(required_bytes / 2^20, digits=4)
+    )
+    started <- proc.time()[['elapsed']]
+    hessian <- tryCatch(
+        .cdrgam_gaulss_outer_hessian(
+            assemblies, solution, solution$sp, family, workers=workers,
+            block_rows=block_rows, memory_bytes=memory_bytes
+        ),
+        error=function(error) error
+    )
+    seconds <- proc.time()[['elapsed']] - started
+    if (inherits(hessian, 'error')) {
+        return(list(status='failed', message=conditionMessage(hessian),
+            seconds=seconds))
+    }
+    log_sp <- log(solution$sp)
+    boundary <- .sparse_outer_hessian_boundary(
+        hessian, log_sp, curvature_tolerance=0.05, log_sp_threshold=8
+    )
+    interior <- setdiff(seq_len(count), boundary)
+    eigenvalues <- if (length(interior)) eigen(
+        hessian[interior, interior, drop=FALSE], symmetric=TRUE,
+        only.values=TRUE
+    )$values else numeric()
+    positive_definite <- if (!length(eigenvalues)) NA else {
+        all(is.finite(eigenvalues)) &&
+            min(eigenvalues) > sqrt(.Machine$double.eps)
+    }
+    gradient <- as.numeric(optimization$gradient)
+    newton <- if (length(interior) && length(gradient) == count) {
+        .sparse_newton_summary(
+            hessian[interior, interior, drop=FALSE], gradient[interior],
+            optimization$value
+        )
+    } else list(predicted_decrease=NA_real_, newton_step_max=NA_real_)
+    sp_names <- unlist(lapply(names(assemblies), function(parameter) {
+        paste0(parameter, ':', assemblies[[parameter]]$sp_names)
+    }), use.names=FALSE)
+    dimnames(hessian) <- list(sp_names, sp_names)
+    if (!is.null(reporter)) reporter$emit(
+        1L, event='exact outer Hessian complete',
+        seconds=format(seconds, digits=5),
+        trace_method=attr(hessian, 'trace_method'),
+        stage_seconds=paste(names(attr(hessian, 'timings')),
+            format(attr(hessian, 'timings'), digits=4, trim=TRUE),
+            sep='=', collapse=','),
+        positive_definite=positive_definite,
+        minimum_eigenvalue=if (length(eigenvalues)) {
+            format(min(eigenvalues), digits=5)
+        } else 'none',
+        predicted_decrease=format(newton$predicted_decrease, digits=5)
+    )
+    list(
+        status='computed',
+        hessian=hessian,
+        boundary=sp_names[boundary],
+        eigenvalues=eigenvalues,
+        positive_definite=positive_definite,
+        predicted_decrease=newton$predicted_decrease,
+        newton_step_max=newton$newton_step_max,
+        negative_directions=if (identical(positive_definite, FALSE)) {
+            .sparse_negative_curvature_directions(
+                hessian, interior, sp_names, log_sp
+            )
+        },
+        seconds=seconds,
+        trace_method=attr(hessian, 'trace_method'),
+        timings=attr(hessian, 'timings')
     )
 }

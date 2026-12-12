@@ -26,6 +26,7 @@ cdrgam(
   impulses,
   responses,
   window = NULL,
+  max_events = NULL,
   knots_l = NULL,
   k_l = NULL,
   k_t = NULL,
@@ -84,9 +85,9 @@ selects the dense reference solver (Gaussian REML, generalized LAML, or
 joint Gaussian location--scale LAML), and \code{"sparse"} uses streamed sparse
 Gaussian, supported generalized, or joint Gaussian location--scale
 optimization. Under REML, the distributional sparse solver ends with exact
-outer scores; large systems use matrix-free stochastic scores for a
-warm-up by default, then use safeguarded trust-region BFGS for exact
-refinement. Distributional QNCV uses exact gradients throughout.
+outer scores. Large systems first update the smoothing parameters with
+an extended Fellner-Schall warm-up by default; safeguarded trust-region
+BFGS then refines them with exact scores. Distributional QNCV uses exact gradients throughout.
 Select the Gaussian trust-region optimizer with
 \code{sparse_control=list(gradient="exact", outer_optimizer="bfgs_trust")}.}
 
@@ -138,12 +139,20 @@ weights, and effective degrees of freedom through the converged PIRLS
 equations. The
 remaining controls below apply to Gaussian sparse fits. The distributional
 sparse solver accepts \code{crossprod_chunk_size}, \code{supernodal},
-\code{optimizer_maxit}, \code{optimizer_gradient_tolerance},
-\code{optimizer_trust_radius}, \code{inner_tolerance},
+\code{optimizer_maxit}, \code{optimizer_relative_tolerance},
+\code{optimizer_gradient_tolerance}, \code{optimizer_trust_radius},
+\code{inner_tolerance},
 \code{inner_relative_tolerance}, \code{inner_maxit}, \code{inner_algorithm},
 \code{inner_schur_rank}, \code{cores},
 \code{gradient}, \code{gradient_probes},
-\code{gradient_workers}, \code{score_batch_size}, and \code{qncv_batch_size}. Its
+\code{gradient_workers}, \code{score_batch_size}, and \code{qncv_batch_size}. Its outer
+optimizer applies the convergence test of mgcv's outer Newton method:
+the largest projected score is at most 5 *
+\code{optimizer_relative_tolerance} * |criterion| and the last accepted step
+changed the criterion by at most \code{optimizer_relative_tolerance} *
+|criterion|. \code{optimizer_relative_tolerance} defaults to mgcv's
+\code{conv.tol}, \code{1e-6}. Supplying \code{optimizer_gradient_tolerance} replaces
+this test with an absolute bound on the largest projected score. Its
 \code{gradient} may be
 \code{"auto"} (the default), \code{"exact"}, or \code{"hybrid"}. Automatic selection
 uses exact scores for small joint systems and a deterministic matrix-free
@@ -214,7 +223,18 @@ start; and \code{"auto"} (the default) uses \code{"efs"} whenever \code{"hybrid"
 would be selected and no warm start otherwise. The exact phase solves
 each inner fit to \code{exact_inner_relative_tolerance} (default the tighter
 of \code{1e-11} and \code{inner_relative_tolerance}), so that criterion noise from
-the inner fit stays below the trust-region improvements;
+the inner fit stays below the trust-region improvements; after the
+optimizer stops, \code{outer_hessian} controls the exact outer Hessian of
+the criterion, which fills the curvature fields of \code{\link[=fit_diagnostics]{fit_diagnostics()}}:
+\code{"auto"} (the default) computes it when its dense inverse and trace
+blocks fit in half of the available memory, \code{"always"} computes it
+regardless, and \code{"never"} skips it. At 24,542 coefficients and 54
+smoothing parameters it takes several hours on the CPU. When its traces
+do not fit in memory as dense matrices, the Hessian uses a CUDA GPU if
+the suggested torch package sees one, unless
+\code{options(cdrgam.device="cpu")} is set; \code{"cuda"} requires the GPU and
+\code{"auto"} is the default. One Newton step with this Hessian follows,
+kept only when it lowers the criterion;
 \code{"auto"} compares predicted exact-score time and memory with the cost of
 finite differences after the first objective factorization;
 \code{gradient_workers} optionally overrides the automatically selected number
@@ -365,7 +385,11 @@ scale formula may be one-sided.}
 \item{window}{Default inclusive lag window inherited by every \code{\link[=irf]{irf()}} term
 that does not define its own \code{window}. \code{NULL} retains the term-level
 default \code{c(0, Inf)}. Every impulse in the applicable series and window is
-included in the response-level design.}
+included in the response-level design unless \code{max_events} caps it.}
+
+\item{max_events}{Optional model-level default for the \code{\link[=irf]{irf()}} history cap:
+the most recent impulses linked to each response. Term-level
+\code{max_events} takes precedence.}
 
 \item{knots_l}{Optional model-level default for \code{\link[=irf]{irf()}} lag-basis
 construction points. Term-level \code{knots_l}, including \code{NULL}, takes

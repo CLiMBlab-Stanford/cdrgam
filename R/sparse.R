@@ -1,38 +1,222 @@
-# Returns crossprod(X) for one chunk of design rows as a symmetric sparse
-# matrix. Columns that are nonzero in at least `dense_fraction` of the rows,
-# such as population IRF terms that every response's history touches, are
-# multiplied as a dense block with BLAS; a general sparse product spends many
-# times longer on such columns. The remaining active columns contribute their
-# sparse-by-dense and sparse-by-sparse blocks. Chunks with fewer than
-# `minimum_dense` dense columns use the sparse product directly.
-.sparse_chunk_crossprod <- function(X, dense_fraction=0.3, minimum_dense=32L) {
+# Splits a design chunk into its dense and sparse active columns for
+# `.sparse_chunk_crossprod()`. Columns that are nonzero in at least
+# `dense_fraction` of the rows, such as population IRF terms that every
+# response's history touches, form a base matrix for BLAS products; a general
+# sparse product spends many times longer on such columns. With fewer than
+# `minimum_dense` such columns the split keeps only the sparse chunk. A split
+# can be built once for a cached design and reused across products with
+# different row weights.
+.sparse_column_split <- function(
+        X, dense_fraction=0.3, minimum_dense=32L, row_groups=FALSE
+) {
     X <- methods::as(methods::as(X, 'CsparseMatrix'), 'generalMatrix')
     counts <- diff(X@p)
     dense <- which(counts >= dense_fraction * nrow(X))
-    if (length(dense) < minimum_dense) {
-        return(Matrix::forceSymmetric(Matrix::crossprod(X), uplo='U'))
+    output <- if (length(dense) < minimum_dense) {
+        list(X=X, dense=integer(), sparse=integer(), dense_block=NULL,
+            sparse_block=NULL)
+    } else {
+        sparse <- setdiff(which(counts > 0L), dense)
+        list(
+            X=NULL, dense=dense, sparse=sparse,
+            dense_block=as.matrix(X[, dense, drop=FALSE]),
+            sparse_block=if (length(sparse)) X[, sparse, drop=FALSE]
+        )
     }
-    sparse <- setdiff(which(counts > 0L), dense)
-    dense_block <- as.matrix(X[, dense, drop=FALSE])
-    dense_product <- crossprod(dense_block)
+    output$rows <- nrow(X)
+    output$columns <- ncol(X)
+    if (isTRUE(row_groups) && !is.null(output$sparse_block)) {
+        output$groups <- .sparse_row_groups(output$sparse_block)
+    }
+    class(output) <- 'cdrgam_column_split'
+    output
+}
+
+# Groups the rows of a sparse block by their exact column pattern and stores
+# each group's columns as a dense matrix. In grouped designs, such as
+# by-subject IRF terms, every row of one subject touches the same columns, so
+# the block is a set of small dense blocks that BLAS multiplies far faster
+# than a general sparse product. Returns NULL when there would be more than
+# `rows / minimum_rows` groups. `row_group` numbers groups in order of first
+# appearance, so two blocks with the same row partition have identical
+# `row_group` vectors.
+.sparse_row_groups <- function(block, minimum_rows=32L) {
+    block <- methods::as(methods::as(block, 'CsparseMatrix'), 'generalMatrix')
+    rows <- nrow(block)
+    if (!rows) return(NULL)
+    by_row <- methods::as(block, 'RsparseMatrix')
+    counts <- diff(by_row@p)
+    key <- vapply(seq_len(rows), function(row) {
+        if (!counts[[row]]) return('')
+        paste(by_row@j[(by_row@p[[row]] + 1L):by_row@p[[row + 1L]]],
+            collapse=',')
+    }, character(1))
+    row_group <- match(key, unique(key))
+    count <- max(row_group)
+    if (count > rows / minimum_rows) return(NULL)
+    members <- split(seq_len(rows), row_group)
+    columns <- lapply(members, function(member) {
+        row <- member[[1L]]
+        if (!counts[[row]]) integer() else
+            by_row@j[(by_row@p[[row]] + 1L):by_row@p[[row + 1L]]] + 1L
+    })
+    blocks <- Map(function(member, column) {
+        as.matrix(block[member, column, drop=FALSE])
+    }, members, columns)
+    list(
+        row_group=row_group,
+        position=unlist(lapply(members, seq_along), use.names=FALSE)[
+            order(unlist(members, use.names=FALSE))
+        ],
+        columns=unname(columns),
+        blocks=unname(blocks),
+        local=unname(members)
+    )
+}
+
+# Returns crossprod(X, v) for the design behind a column split.
+.sparse_split_vector_crossprod <- function(split, v) {
+    if (!is.null(split$X)) return(as.numeric(Matrix::crossprod(split$X, v)))
+    output <- numeric(split$columns)
+    output[split$dense] <- as.numeric(crossprod(split$dense_block, v))
+    if (length(split$sparse)) {
+        output[split$sparse] <- as.numeric(
+            Matrix::crossprod(split$sparse_block, v)
+        )
+    }
+    output
+}
+
+# Restricts row groups to a subset of rows. Each present group keeps the rows
+# of its dense block that fall in `rows`, in the order of `rows`, and records
+# their positions within the subset.
+.sparse_row_groups_rows <- function(groups, rows) {
+    if (is.null(groups)) return(NULL)
+    ids <- groups$row_group[rows]
+    present <- unique(ids)
+    local <- split(seq_along(rows), factor(ids, levels=present))
+    list(
+        row_group=match(ids, present),
+        position=NULL,
+        columns=groups$columns[present],
+        blocks=Map(function(group, positions) {
+            groups$blocks[[group]][
+                groups$position[rows[positions]], , drop=FALSE
+            ]
+        }, present, local),
+        local=unname(local)
+    )
+}
+
+# Returns the triplets of sum_g crossprod(A_g, w_g * B_g) over row groups
+# shared by two grouped blocks, where A_g and B_g are the groups' dense
+# blocks. Column indices are those of the blocks.
+.sparse_grouped_product <- function(left, right, weights=NULL) {
+    rows <- integer(); columns <- integer(); values <- numeric()
+    pieces <- lapply(seq_along(left$blocks), function(g) {
+        local <- left$local[[g]]
+        right_block <- right$blocks[[g]]
+        if (!is.null(weights)) right_block <- weights[local] * right_block
+        product <- crossprod(left$blocks[[g]], right_block)
+        list(
+            i=rep(left$columns[[g]], times=ncol(product)),
+            j=rep(right$columns[[g]], each=nrow(product)),
+            x=as.vector(product)
+        )
+    })
+    list(
+        i=unlist(lapply(pieces, `[[`, 'i'), use.names=FALSE),
+        j=unlist(lapply(pieces, `[[`, 'j'), use.names=FALSE),
+        x=unlist(lapply(pieces, `[[`, 'x'), use.names=FALSE)
+    )
+}
+
+# Returns crossprod(B, D) for a grouped sparse block B and a dense matrix D
+# over the same rows, as a dense matrix with one row per column of B.
+.sparse_grouped_dense_product <- function(groups, dense, column_count) {
+    output <- matrix(0, column_count, ncol(dense))
+    for (g in seq_along(groups$blocks)) {
+        local <- groups$local[[g]]
+        output[groups$columns[[g]], ] <- output[groups$columns[[g]], ] +
+            crossprod(groups$blocks[[g]], dense[local, , drop=FALSE])
+    }
+    output
+}
+
+# Restricts a column split to a subset of its rows.
+.sparse_column_split_rows <- function(split, rows) {
+    take <- function(block) if (!is.null(block)) block[rows, , drop=FALSE]
+    split$X <- take(split$X)
+    split$dense_block <- take(split$dense_block)
+    split$sparse_block <- take(split$sparse_block)
+    split$groups <- .sparse_row_groups_rows(split$groups, rows)
+    split$rows <- length(rows)
+    split
+}
+
+# Returns crossprod(X), or crossprod(X, weights * X) when row `weights` are
+# supplied, for one chunk of design rows as a symmetric sparse matrix. Weights
+# may be negative, as for observed-information terms. `X` is a design chunk or
+# a split from `.sparse_column_split()`. The dense columns are multiplied with
+# BLAS, and the remaining active columns contribute their sparse-by-dense and
+# sparse-by-sparse blocks.
+.sparse_chunk_crossprod <- function(
+        X, weights=NULL, dense_fraction=0.3, minimum_dense=32L
+) {
+    split <- if (inherits(X, 'cdrgam_column_split')) X else {
+        .sparse_column_split(X, dense_fraction, minimum_dense)
+    }
+    if (!is.null(weights) && length(weights) != split$rows) {
+        stop('Cross-product weights must have one value per design row')
+    }
+    weighted <- function(block) {
+        if (is.null(weights)) block
+        else if (is.matrix(block)) weights * block
+        else Matrix::Diagonal(x=weights) %*% block
+    }
+    if (!length(split$dense)) {
+        return(Matrix::forceSymmetric(
+            Matrix::crossprod(split$X, weighted(split$X)), uplo='U'
+        ))
+    }
+    dense <- split$dense
+    sparse <- split$sparse
+    dense_block <- split$dense_block
+    weighted_dense <- weighted(dense_block)
+    dense_product <- crossprod(dense_block, weighted_dense)
     rows <- rep(dense, times=length(dense))
     columns <- rep(dense, each=length(dense))
     values <- as.vector(dense_product)
     if (length(sparse)) {
-        sparse_block <- X[, sparse, drop=FALSE]
-        cross <- as.matrix(Matrix::crossprod(sparse_block, dense_block))
+        sparse_block <- split$sparse_block
+        groups <- split$groups
+        cross <- if (is.null(groups)) {
+            as.matrix(Matrix::crossprod(sparse_block, weighted_dense))
+        } else {
+            .sparse_grouped_dense_product(
+                groups, weighted_dense, length(sparse)
+            )
+        }
         rows <- c(rows, rep(sparse, times=length(dense)),
             rep(dense, each=length(sparse)))
         columns <- c(columns, rep(dense, each=length(sparse)),
             rep(sparse, times=length(dense)))
         values <- c(values, as.vector(cross), as.vector(cross))
-        sparse_product <- methods::as(
-            Matrix::crossprod(sparse_block), 'TsparseMatrix'
-        )
-        sparse_product <- methods::as(sparse_product, 'generalMatrix')
-        rows <- c(rows, sparse[sparse_product@i + 1L])
-        columns <- c(columns, sparse[sparse_product@j + 1L])
-        values <- c(values, sparse_product@x)
+        if (is.null(groups)) {
+            sparse_product <- methods::as(
+                Matrix::crossprod(sparse_block, weighted(sparse_block)),
+                'TsparseMatrix'
+            )
+            sparse_product <- methods::as(sparse_product, 'generalMatrix')
+            rows <- c(rows, sparse[sparse_product@i + 1L])
+            columns <- c(columns, sparse[sparse_product@j + 1L])
+            values <- c(values, sparse_product@x)
+        } else {
+            grouped <- .sparse_grouped_product(groups, groups, weights)
+            rows <- c(rows, sparse[grouped$i])
+            columns <- c(columns, sparse[grouped$j])
+            values <- c(values, grouped$x)
+        }
     }
     # The dense blocks hold exact zeros wherever two columns share no row,
     # such as coefficients of different subjects within one chunk. Storing
@@ -40,7 +224,93 @@
     upper <- rows <= columns & values != 0
     Matrix::sparseMatrix(
         i=rows[upper], j=columns[upper], x=values[upper],
-        dims=c(ncol(X), ncol(X)), symmetric=TRUE
+        dims=c(split$columns, split$columns), symmetric=TRUE
+    )
+}
+
+# Returns crossprod(A, weights * B) as a sparse matrix for two splits from
+# `.sparse_column_split()` over the same rows, such as the location and scale
+# designs of a distributional model. Dense-by-dense blocks use BLAS.
+.sparse_split_crossprod_pair <- function(A, B, weights=NULL) {
+    if (A$rows != B$rows) stop('Paired splits must have the same rows')
+    if (!is.null(weights) && length(weights) != A$rows) {
+        stop('Cross-product weights must have one value per design row')
+    }
+    parts <- function(split) {
+        if (!is.null(split$X)) {
+            return(list(list(index=seq_len(split$columns), block=split$X)))
+        }
+        output <- list(list(index=split$dense, block=split$dense_block))
+        if (length(split$sparse)) output[[2L]] <- list(
+            index=split$sparse, block=split$sparse_block
+        )
+        output
+    }
+    weighted <- function(block) {
+        if (is.null(weights)) block
+        else if (is.matrix(block)) weights * block
+        else Matrix::Diagonal(x=weights) %*% block
+    }
+    rows <- integer(); columns <- integer(); values <- numeric()
+    # With a shared row partition the sparse blocks multiply group by group,
+    # and each sparse-by-dense product does too.
+    grouped <- !is.null(A$groups) && !is.null(B$groups) &&
+        identical(A$groups$row_group, B$groups$row_group)
+    for (left in parts(A)) for (right in parts(B)) {
+        left_sparse <- !is.matrix(left$block) && !is.null(A$groups) &&
+            identical(left$index, A$sparse)
+        right_sparse <- !is.matrix(right$block) && !is.null(B$groups) &&
+            identical(right$index, B$sparse)
+        if (grouped && left_sparse && right_sparse) {
+            product <- .sparse_grouped_product(A$groups, B$groups, weights)
+            keep <- product$x != 0
+            rows <- c(rows, left$index[product$i[keep]])
+            columns <- c(columns, right$index[product$j[keep]])
+            values <- c(values, product$x[keep])
+            next
+        }
+        if (left_sparse && is.matrix(right$block)) {
+            product <- .sparse_grouped_dense_product(
+                A$groups, weighted(right$block), length(left$index)
+            )
+            keep <- which(product != 0, arr.ind=TRUE)
+            rows <- c(rows, left$index[keep[, 1L]])
+            columns <- c(columns, right$index[keep[, 2L]])
+            values <- c(values, product[keep])
+            next
+        }
+        if (right_sparse && is.matrix(left$block)) {
+            product <- t(.sparse_grouped_dense_product(
+                B$groups,
+                if (is.null(weights)) left$block else weights * left$block,
+                length(right$index)
+            ))
+            keep <- which(product != 0, arr.ind=TRUE)
+            rows <- c(rows, left$index[keep[, 1L]])
+            columns <- c(columns, right$index[keep[, 2L]])
+            values <- c(values, product[keep])
+            next
+        }
+        product <- if (is.matrix(left$block) && is.matrix(right$block)) {
+            crossprod(left$block, weighted(right$block))
+        } else Matrix::crossprod(left$block, weighted(right$block))
+        if (is.matrix(product)) {
+            keep <- which(product != 0, arr.ind=TRUE)
+            rows <- c(rows, left$index[keep[, 1L]])
+            columns <- c(columns, right$index[keep[, 2L]])
+            values <- c(values, product[keep])
+        } else {
+            product <- methods::as(
+                methods::as(product, 'generalMatrix'), 'TsparseMatrix'
+            )
+            keep <- product@x != 0
+            rows <- c(rows, left$index[product@i[keep] + 1L])
+            columns <- c(columns, right$index[product@j[keep] + 1L])
+            values <- c(values, product@x[keep])
+        }
+    }
+    Matrix::sparseMatrix(
+        i=rows, j=columns, x=values, dims=c(A$columns, B$columns)
     )
 }
 
@@ -1642,7 +1912,8 @@
         penalty_scores,
         likelihood_derivatives,
         quadratic_scale=1,
-        trace_workers=1L
+        trace_workers=1L,
+        likelihood_traces=NULL
 ) {
     if (!length(penalty_derivatives) ||
             length(penalty_derivatives) != length(penalty_scores)) {
@@ -1659,34 +1930,58 @@
         right_hand_sides
     ))
     solve_seconds <- proc.time()[['elapsed']] - started
-    started <- proc.time()[['elapsed']]
-    likelihood <- likelihood_derivatives(coefficient_derivatives)
-    likelihood_seconds <- proc.time()[['elapsed']] - started
-    direction_workers <- attr(likelihood, 'direction_workers', exact=TRUE)
-    design_cache_bytes <- attr(likelihood, 'design_cache_bytes', exact=TRUE)
-    if (length(likelihood) != length(penalty_derivatives)) {
-        stop('The likelihood derivative kernel returned the wrong batch size')
-    }
-    system_derivatives <- Map(function(likelihood_part, penalty_part) {
-        Matrix::forceSymmetric(
-            likelihood_part + penalty_part,
-            uplo='U'
-        )
-    }, likelihood, penalty_derivatives)
     dimension <- nrow(penalty_derivatives[[1L]])
     trace_chunk_size <- .cdrgam_sparse_trace_chunk_size(
         dimension, trace_workers
     )
+    # A trace kernel gives tr(A^{-1} dH_k) directly; the selected-inverse
+    # pass then needs only the sparse penalty derivatives.
     started <- proc.time()[['elapsed']]
-    determinant_scores <- .sparse_logdet_scores(
-        factor,
-        system_derivatives,
-        rep.int(1, length(system_derivatives)),
-        supports=rep(list(seq_len(dimension)), length(system_derivatives)),
-        chunk_size=trace_chunk_size,
-        workers=trace_workers
-    )
-    trace_seconds <- proc.time()[['elapsed']] - started
+    traced <- if (is.null(likelihood_traces)) NULL else {
+        likelihood_traces(coefficient_derivatives)
+    }
+    if (!is.null(traced)) {
+        likelihood_seconds <- proc.time()[['elapsed']] - started
+        if (length(traced) != length(penalty_derivatives)) {
+            stop('The likelihood trace kernel returned the wrong batch size')
+        }
+        started <- proc.time()[['elapsed']]
+        determinant_scores <- as.numeric(traced) + .sparse_logdet_scores(
+            factor,
+            penalty_derivatives,
+            rep.int(1, length(penalty_derivatives)),
+            chunk_size=trace_chunk_size,
+            workers=trace_workers
+        )
+        trace_seconds <- proc.time()[['elapsed']] - started
+        direction_workers <- 1
+        design_cache_bytes <- 0
+    } else {
+        started <- proc.time()[['elapsed']]
+        likelihood <- likelihood_derivatives(coefficient_derivatives)
+        likelihood_seconds <- proc.time()[['elapsed']] - started
+        direction_workers <- attr(likelihood, 'direction_workers', exact=TRUE)
+        design_cache_bytes <- attr(likelihood, 'design_cache_bytes', exact=TRUE)
+        if (length(likelihood) != length(penalty_derivatives)) {
+            stop('The likelihood derivative kernel returned the wrong batch size')
+        }
+        system_derivatives <- Map(function(likelihood_part, penalty_part) {
+            Matrix::forceSymmetric(
+                likelihood_part + penalty_part,
+                uplo='U'
+            )
+        }, likelihood, penalty_derivatives)
+        started <- proc.time()[['elapsed']]
+        determinant_scores <- .sparse_logdet_scores(
+            factor,
+            system_derivatives,
+            rep.int(1, length(system_derivatives)),
+            supports=rep(list(seq_len(dimension)), length(system_derivatives)),
+            chunk_size=trace_chunk_size,
+            workers=trace_workers
+        )
+        trace_seconds <- proc.time()[['elapsed']] - started
+    }
     started <- proc.time()[['elapsed']]
     output <- vapply(seq_along(penalty_derivatives), function(index) {
         as.numeric(Matrix::crossprod(

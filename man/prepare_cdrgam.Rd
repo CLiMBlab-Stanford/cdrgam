@@ -9,6 +9,7 @@ prepare_cdrgam(
   impulses,
   responses,
   window = NULL,
+  max_events = NULL,
   knots_l = NULL,
   k_l = NULL,
   k_t = NULL,
@@ -41,7 +42,11 @@ scale formula may be one-sided.}
 \item{window}{Default inclusive lag window inherited by every \code{\link[=irf]{irf()}} term
 that does not define its own \code{window}. \code{NULL} retains the term-level
 default \code{c(0, Inf)}. Every impulse in the applicable series and window is
-included in the response-level design.}
+included in the response-level design unless \code{max_events} caps it.}
+
+\item{max_events}{Optional model-level default for the \code{\link[=irf]{irf()}} history cap:
+the most recent impulses linked to each response. Term-level
+\code{max_events} takes precedence.}
 
 \item{knots_l}{Optional model-level default for \code{\link[=irf]{irf()}} lag-basis
 construction points. Term-level \code{knots_l}, including \code{NULL}, takes

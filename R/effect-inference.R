@@ -185,7 +185,10 @@
 #' deviation, from Gaussian draws with the estimand correlation for Wald and
 #' delta inference, or from the coefficient draws for simulation. The
 #' adjusted p-values are single-step max-modulus p-values, estimated from
-#' those draws and never below the unadjusted p-value.
+#' those draws and never below the unadjusted p-value. A value the draws
+#' cannot resolve, because fewer than 10 simulated maxima reach the
+#' statistic, is replaced by the Bonferroni bound, which is conservative.
+#' No adjusted p-value exceeds that bound.
 #'
 #' @inheritParams estimate_effect
 #' @param effects A named list of effect specifications. Each is a list with
@@ -336,11 +339,7 @@ effect_inference <- function(
     }
     maxima <- band$maxima
     critical <- band$critical
-    adjusted <- vapply(seq_len(count), function(j) {
-        if (!informative[[j]]) return(NA_real_)
-        if (is.null(maxima)) return(p_value[[j]])
-        max(p_value[[j]], mean(maxima >= abs(statistic[[j]])))
-    }, numeric(1))
+    adjusted <- .cdr_adjusted_p(p_value, statistic, informative, band)
     result <- data.frame(
         estimand=labels,
         estimate=as.numeric(estimate),
@@ -398,10 +397,13 @@ effect_inference <- function(
         maxima <- apply(deviations, 2L, max)
         # Perfectly correlated coordinates move together, so the maximum is
         # one standard normal in absolute value.
-        if (sum(positive) == 1L) return(list(critical=pointwise, maxima=maxima))
+        if (sum(positive) == 1L) {
+            return(list(critical=pointwise, maxima=maxima, rank=1L))
+        }
         return(list(
             critical=max(pointwise, stats::quantile(maxima, level, names=FALSE)),
-            maxima=maxima
+            maxima=maxima,
+            rank=sum(positive)
         ))
     }
     scale <- apply(draws, 1L, stats::sd)
@@ -409,7 +411,30 @@ effect_inference <- function(
     if (!any(keep)) return(list(critical=NA_real_, maxima=NULL))
     deviations <- abs(draws[keep, , drop=FALSE] - estimate[keep]) / scale[keep]
     maxima <- apply(deviations, 2L, max)
-    list(critical=stats::quantile(maxima, level, names=FALSE), maxima=maxima)
+    list(critical=stats::quantile(maxima, level, names=FALSE), maxima=maxima,
+        rank=NA_integer_)
+}
+
+# Single-step max-modulus adjusted p-values. The simulated tail area
+# P(max |Z| >= |z|) cannot resolve values below 1 / length(maxima), and is
+# zero when no simulated maximum reaches the statistic. With fewer than
+# `minimum_exceedances` exceedances, the Bonferroni bound over the
+# informative estimands is used instead; it is never below the true value.
+# A rank-one correlation makes every estimand the same standard normal, so
+# the adjusted p-value is the unadjusted one.
+.cdr_adjusted_p <- function(
+        p_value, statistic, informative, band, minimum_exceedances=10L
+) {
+    maxima <- band$maxima
+    tests <- sum(informative)
+    vapply(seq_along(p_value), function(j) {
+        if (!informative[[j]]) return(NA_real_)
+        if (is.null(maxima) || identical(band$rank, 1L)) return(p_value[[j]])
+        bonferroni <- min(1, tests * p_value[[j]])
+        exceedances <- sum(maxima >= abs(statistic[[j]]))
+        if (exceedances < minimum_exceedances) return(bonferroni)
+        min(bonferroni, max(p_value[[j]], exceedances / length(maxima)))
+    }, numeric(1))
 }
 
 #' Simultaneous critical values

@@ -259,8 +259,16 @@ stopifnot(
     !numerically_converged(6.2743e-9, 1.0594e-8, 299647.5249),
     !numerically_converged(-1, 1.0594e-8, 299647.5249),
     !numerically_converged(-6.2743e-9, 1, 299647.5249),
+    # Automatic selection depends on the estimated joint factor memory, not
+    # the coefficient count.
     identical(inner_algorithm('auto', 255L), 'joint'),
-    identical(inner_algorithm('auto', 256L), 'mixed'),
+    identical(inner_algorithm('auto', 100000L), 'joint'),
+    identical(inner_algorithm('auto', 1000L, factor_bytes=1e6,
+        available_bytes=1e9), 'joint'),
+    identical(inner_algorithm('auto', 1000L, factor_bytes=3e8,
+        available_bytes=1e9), 'mixed'),
+    identical(inner_algorithm('auto', 1000L, factor_bytes=NA_real_,
+        available_bytes=1e9), 'joint'),
     identical(inner_algorithm('schur', 1000L), 'schur'),
     identical(inner_algorithm('joint', 1000L), 'joint'),
     identical(forcing_tolerance(100), 0.1),
@@ -411,6 +419,9 @@ if (.Platform$OS.type != 'windows') {
         cdrgam:::.cdrgam_r_memory()
     ), na.rm=TRUE)
     options(cdrgam.memory_limit_bytes=process_rss + 1024^3)
+    # The worker and design-cache plumbing below belongs to the
+    # direction-matrix path, which the trace kernel otherwise replaces.
+    previous_kernel <- options(cdrgam.gaulss_trace_kernel=FALSE)
     concurrent <- cdrgam:::.cdrgam_gaulss_sparse_score(
         assemblies, retained$solution, exp(log_sp), family, workers=2L
     )
@@ -420,6 +431,7 @@ if (.Platform$OS.type != 'windows') {
         assemblies, retained$solution, exp(log_sp), family, workers=2L
     )
     options(cdrgam.memory_limit_bytes=previous_memory_limit)
+    options(previous_kernel)
     streamed_timing <- attr(streamed, 'score_plan')$batch_timings[[1L]]
     stopifnot(
         isTRUE(all.equal(
@@ -775,7 +787,10 @@ stopifnot(
     max(abs(cold$coefficients - warm$coefficients)) < 1e-4,
     max(abs(cold$linear_predictors - warm$linear_predictors)) < 1e-4,
     warm$iterations <= cold$iterations,
-    cold$iterations < joint$iterations
+    # Direct Newton steps let the joint solve finish before the accelerated
+    # alternating solve.
+    joint$newton_steps > 0L,
+    joint$iterations < cold$iterations
 )
 
 cat('Sparse distributional score checks passed.\n')

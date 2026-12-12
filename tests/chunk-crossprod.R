@@ -27,6 +27,65 @@ stopifnot(
     agree(sparse)
 )
 
+# Row weights, including negative observed-information weights, give
+# crossprod(X, weights * X) on the dense, mixed, and fallback paths.
+agree_weighted <- function(X, weights) {
+    fast <- chunk_crossprod(X, weights=weights)
+    reference <- as.matrix(Matrix::crossprod(X, weights * X))
+    isTRUE(Matrix::isSymmetric(fast)) &&
+        max(abs(as.matrix(fast) - reference)) <=
+            1e-10 * max(1, max(abs(reference)))
+}
+positive <- stats::rexp(rows)
+signed <- stats::rnorm(rows)
+stopifnot(
+    agree_weighted(cbind(dense, sparse), positive),
+    agree_weighted(cbind(sparse, empty, dense), signed),
+    agree_weighted(cbind(dense[, 1:10], sparse), signed),
+    agree_weighted(dense, signed),
+    agree_weighted(sparse, positive),
+    inherits(try(chunk_crossprod(dense, weights=positive[-1L]),
+        silent=TRUE), 'try-error')
+)
+
+# A column split built once gives the same products for any weights, and its
+# row subsets match products of the subsetted chunk.
+split_columns <- cdrgam:::.sparse_column_split
+split_rows <- cdrgam:::.sparse_column_split_rows
+mixed <- cbind(sparse, empty, dense)
+split <- split_columns(mixed)
+subset <- 101:300
+same <- function(a, b) max(abs(as.matrix(a) - as.matrix(b))) <=
+    1e-10 * max(1, max(abs(as.matrix(b))))
+stopifnot(
+    length(split$dense) == ncol(dense),
+    same(chunk_crossprod(split, weights=signed),
+        Matrix::crossprod(mixed, signed * mixed)),
+    same(chunk_crossprod(split_rows(split, subset), weights=positive[subset]),
+        Matrix::crossprod(mixed[subset, ], positive[subset] * mixed[subset, ])),
+    length(split_columns(sparse)$dense) == 0L,
+    same(chunk_crossprod(split_rows(split_columns(sparse), subset)),
+        Matrix::crossprod(sparse[subset, ]))
+)
+
+# Paired splits give the rectangular weighted product used for the
+# location-by-scale block, for every mix of dense and fallback splits.
+pair <- cdrgam:::.sparse_split_crossprod_pair
+other <- cbind(dense[, 1:40], sparse[, 1:50])
+for (left in list(mixed, sparse)) for (right in list(other, sparse)) {
+    stopifnot(same(
+        pair(split_columns(left), split_columns(right), weights=signed),
+        Matrix::crossprod(left, signed * right)
+    ))
+}
+stopifnot(
+    same(pair(split_rows(split_columns(mixed), subset),
+        split_rows(split_columns(other), subset)),
+        Matrix::crossprod(mixed[subset, ], other[subset, ])),
+    inherits(try(pair(split_columns(mixed), split_rows(split, subset)),
+        silent=TRUE), 'try-error')
+)
+
 # Columns that share no row give exact zeros in the dense blocks; these are
 # not stored, so the pattern matches a plain sparse cross product. Here two
 # groups of dense columns occupy disjoint rows, as for two subjects in one
@@ -107,3 +166,59 @@ for (range in list(c(1L, 120L), c(180L, 260L), c(401L, 500L))) {
         max(abs(as.matrix(expanded) - reference)) < 1e-10 * max(1, abs(reference))
     )
 }
+
+# Row groups: rows that share a column pattern, as in by-subject IRF terms,
+# multiply as dense blocks. Products, row subsets, and location-scale pairs
+# must match the ungrouped products.
+set.seed(3141)
+group_rows <- 640L
+subjects <- 8L
+subject <- rep(seq_len(subjects), each=group_rows / subjects)
+by_subject <- function(width) {
+    blocks <- lapply(seq_len(subjects), function(g) {
+        values <- matrix(0, group_rows, width)
+        values[subject == g, ] <- stats::rnorm(sum(subject == g) * width)
+        values
+    })
+    Matrix::Matrix(do.call(cbind, blocks), sparse=TRUE)
+}
+population <- Matrix::Matrix(
+    matrix(stats::rnorm(group_rows * 40L), group_rows), sparse=TRUE
+)
+location <- cbind(population, by_subject(6L))
+scale <- cbind(by_subject(4L), population[, 1:35])
+grouped_location <- split_columns(location, row_groups=TRUE)
+grouped_scale <- split_columns(scale, row_groups=TRUE)
+plain_location <- split_columns(location)
+plain_scale <- split_columns(scale)
+weights <- stats::rnorm(group_rows)
+subset <- c(5:150, 300:420)
+pair <- cdrgam:::.sparse_split_crossprod_pair
+stopifnot(
+    !is.null(grouped_location$groups),
+    length(grouped_location$groups$blocks) == subjects,
+    identical(grouped_location$groups$row_group, grouped_scale$groups$row_group),
+    same(chunk_crossprod(grouped_location, weights=weights),
+        Matrix::crossprod(location, weights * location)),
+    same(chunk_crossprod(grouped_scale, weights=weights),
+        chunk_crossprod(plain_scale, weights=weights)),
+    same(chunk_crossprod(split_rows(grouped_location, subset),
+            weights=weights[subset]),
+        Matrix::crossprod(location[subset, ],
+            weights[subset] * location[subset, ])),
+    same(pair(grouped_location, grouped_scale, weights=weights),
+        Matrix::crossprod(location, weights * scale)),
+    same(pair(split_rows(grouped_location, subset),
+            split_rows(grouped_scale, subset), weights=weights[subset]),
+        Matrix::crossprod(location[subset, ], weights[subset] * scale[subset, ])),
+    # A grouped split paired with an ungrouped one.
+    same(pair(grouped_location, plain_scale, weights=weights),
+        Matrix::crossprod(location, weights * scale)),
+    same(pair(plain_location, grouped_scale),
+        Matrix::crossprod(location, scale)),
+    # Rows with nearly unique patterns would give tiny groups, so the split
+    # keeps the sparse product.
+    is.null(split_columns(cbind(population, sparse[seq_len(400L), ][
+        rep(seq_len(400L), length.out=group_rows), ]), row_groups=TRUE)$groups)
+)
+cat('row-group cross-product checks passed\n')

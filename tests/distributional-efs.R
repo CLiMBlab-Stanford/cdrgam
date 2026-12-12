@@ -65,5 +65,11 @@ stopifnot(
     isTRUE(warmed$converged),
     is.finite(warmed$reml),
     is.finite(exact$reml),
-    warmed$reml <= exact$reml + 1e-3 * max(1, abs(exact$reml))
+    warmed$reml <= exact$reml + 1e-3 * max(1, abs(exact$reml)),
+    # The solver line names the warm-up that ran.
+    grepl('Fellner-Schall warm-up', warmed$cdrgam$solver, fixed=TRUE),
+    identical(cdrgam:::.cdrgam_gaulss_inner_method('joint'),
+        'Fisher scoring with Newton steps'),
+    identical(cdrgam:::.cdrgam_gaulss_inner_method('mixed'), 'Fisher scoring'),
+    !grepl('warm-up', exact$cdrgam$solver, fixed=TRUE)
 )

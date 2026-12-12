@@ -359,6 +359,35 @@ resized_error <- tryCatch(
 )
 stopifnot(grepl('differing fields: dimension', resized_error, fixed=TRUE))
 
+# Distributional signatures nest numeric summaries inside per-parameter
+# lists. Rounding-level differences there, as on another node, still match;
+# real changes and structural fields do not.
+summary <- cdrgam:::.solver_numeric_signature
+nested <- list(parameters=list(location=list(
+    dimension=10L,
+    response=summary(seq(0.1, 3, length.out=40)),
+    design=list(list(grouped=FALSE, values=summary(sin(1:50))))
+)))
+nudged <- nested
+nudged$parameters$location$response <-
+    nudged$parameters$location$response * (1 + 4 * .Machine$double.eps)
+nudged$parameters$location$design[[1L]]$values[['square']] <-
+    nudged$parameters$location$design[[1L]]$values[['square']] *
+        (1 - 4 * .Machine$double.eps)
+moved <- nested
+moved$parameters$location$response[['sum']] <-
+    moved$parameters$location$response[['sum']] + 1e-3
+regrouped <- nested
+regrouped$parameters$location$design[[1L]]$grouped <- TRUE
+stopifnot(
+    identical(cdrgam:::.checkpoint_signature_differences(nested, nudged),
+        character()),
+    identical(cdrgam:::.checkpoint_signature_differences(nested, moved),
+        'parameters'),
+    identical(cdrgam:::.checkpoint_signature_differences(nested, regrouped),
+        'parameters')
+)
+
 # The dense reference backend obeys the same checkpoint contract.
 block_checkpoint <- tempfile('cdrgam-block-checkpoint-', fileext='.rds')
 block <- cdrgam.fit(

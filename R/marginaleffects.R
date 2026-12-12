@@ -40,7 +40,8 @@
             stream$series,
             stream$impulse_time,
             stream$response_time,
-            specifications[[index]]$window
+            specifications[[index]]$window,
+            specifications[[index]]$max_events
         )
         keys <- paste(links$response_index, links$impulse_index, sep='\034')
         term_pairs[[position]] <- keys

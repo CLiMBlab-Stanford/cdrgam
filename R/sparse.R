@@ -5822,7 +5822,8 @@
             outer_hessian,
             setdiff(seq_len(nrow(outer_hessian)), hessian_boundary_index),
             c(sp_names, 'log_scale'),
-            log(solution$sp)
+            log(solution$sp),
+            gradient=if (!is.null(analytic) && !gcv) analytic_gradient
         )
     } else NULL
     boundary_tolerance <- 1e-6
@@ -7004,7 +7005,8 @@ logLik.cdrgam_sparse <- function(object, ...) {
         hessian_boundary=boundary,
         hessian_negative_directions=if (identical(positive_definite, FALSE)) {
             .sparse_negative_curvature_directions(
-                hessian, interior, parameter_names, log_sp
+                hessian, interior, parameter_names, log_sp,
+                gradient=if (length(gradient) == nrow(hessian)) gradient
             )
         } else NULL,
         predicted_decrease=newton$predicted_decrease,
@@ -7019,17 +7021,22 @@ logLik.cdrgam_sparse <- function(object, ...) {
 
 # Describes each negative-curvature direction of the interior outer Hessian.
 # A direction whose eigenvector puts at least `loading` of its unit length on
-# one smoothing parameter is "single": the criterion still decreases along
-# that parameter alone, so the optimizer stopped before the optimum. Other
-# directions are "mixed" and indicate a ridge or saddle among several
-# parameters.
+# one smoothing parameter is "single": the criterion may still decrease along
+# that parameter alone. Other directions are "mixed" and indicate a ridge or
+# saddle among several parameters. With the outer `gradient`, each direction
+# records the gradient along it and `improvement_bound`, the largest decrease
+# of a quadratic model along it over `span` log units, the width of the
+# log smoothing-parameter range. A small bound means the criterion is flat
+# along the direction rather than still decreasing.
 .sparse_negative_curvature_directions <- function(
         hessian,
         interior,
         parameter_names,
         log_sp,
         tolerance=sqrt(.Machine$double.eps),
-        loading=0.9
+        loading=0.9,
+        gradient=NULL,
+        span=50
 ) {
     empty <- data.frame(
         eigenvalue=numeric(),
@@ -7037,8 +7044,21 @@ logLik.cdrgam_sparse <- function(object, ...) {
         parameter=character(),
         loading=numeric(),
         log_sp=numeric(),
+        gradient=numeric(),
+        improvement_bound=numeric(),
         stringsAsFactors=FALSE
     )
+    if (!is.null(gradient)) {
+        gradient <- as.numeric(gradient)
+        # A profiled scale parameter has no gradient entry; it is stationary.
+        if (is.matrix(hessian) && length(gradient) < nrow(hessian)) {
+            gradient <- c(gradient, numeric(nrow(hessian) - length(gradient)))
+        }
+        if (!is.matrix(hessian) || length(gradient) != nrow(hessian) ||
+                any(!is.finite(gradient))) {
+            gradient <- NULL
+        }
+    }
     if (!is.matrix(hessian) || !length(interior)) return(empty)
     block <- hessian[interior, interior, drop=FALSE]
     decomposition <- tryCatch(
@@ -7053,13 +7073,20 @@ logLik.cdrgam_sparse <- function(object, ...) {
         dominant <- which.max(abs(vector))
         parameter <- interior[[dominant]]
         weight <- vector[[dominant]]^2
+        eigenvalue <- decomposition$values[[index]]
+        slope <- if (is.null(gradient)) NA_real_ else {
+            sum(vector * gradient[interior])
+        }
         data.frame(
-            eigenvalue=decomposition$values[[index]],
+            eigenvalue=eigenvalue,
             kind=if (weight >= loading^2) 'single' else 'mixed',
             parameter=parameter_names[[parameter]],
             loading=abs(vector[[dominant]]),
             log_sp=if (parameter <= length(log_sp)) log_sp[[parameter]] else
                 NA_real_,
+            gradient=slope,
+            improvement_bound=abs(slope) * span +
+                max(0, -eigenvalue) * span^2 / 2,
             stringsAsFactors=FALSE
         )
     })

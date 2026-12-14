@@ -1,3 +1,21 @@
+# cdrgam 0.6.1
+
+- A smoothing-parameter optimizer that can no longer measure progress, at
+  the criterion's precision floor or after its trust radius collapses,
+  reports convergence when the analytic Hessian bounds the remaining
+  improvement below max(0.1, relative tolerance times the criterion). Along
+  flat directions the bound is the unresolved gradient times the widest
+  parameter range. Before, such fits were reported as nonconverged even
+  when the remaining improvement was about 10^-8 of the criterion.
+
+- `fit_diagnostics()` no longer reports `optimizer_stopped_short` for
+  negative-curvature directions along which the criterion could fall by at
+  most that threshold across the log smoothing-parameter range. It reports
+  them in a `flat_outer_directions` note: those smoothing parameters are
+  weakly identified. `hessian_negative_directions` records each direction's
+  `gradient` and `improvement_bound`. Before, eigenvalues of about -5e-10
+  were reported as a stop before the optimum.
+
 # cdrgam 0.6.0
 
 - The exact outer Hessian of a sparse `gaulss` fit computes its traces on a

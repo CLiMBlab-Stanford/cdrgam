@@ -80,3 +80,71 @@ stopifnot(
     identical(stopped$convergence, 0L),
     grepl('converged to criterion precision', stopped$message, fixed=TRUE)
 )
+
+# A negative-curvature direction records the gradient along it and a bound
+# on the criterion decrease across the log smoothing-parameter range. One
+# with a bound within the stopped-short threshold is flat: it is reported in
+# a note, not as a stop before the optimum.
+flat <- directions(diag(c(2, -5e-10, 3, 1)), 1:4, names, c(1, -4, 2),
+    gradient=c(0.1, 1e-5, 0.1))
+steep <- directions(diag(c(2, -5e-10, 3, 1)), 1:4, names, c(1, -4, 2),
+    gradient=c(0.1, 0.01, 0.1))
+stopifnot(
+    abs(flat$gradient - 1e-5) < 1e-12,
+    abs(flat$improvement_bound - (1e-5 * 50 + 5e-10 * 50^2 / 2)) < 1e-12,
+    abs(steep$improvement_bound - (0.01 * 50 + 5e-10 * 50^2 / 2)) < 1e-12,
+    is.na(single$improvement_bound)
+)
+flat_diagnostics <- fit_diagnostics(fake_fit(hessian_positive_definite=FALSE,
+    hessian_negative_directions=flat))
+stopifnot(
+    length(flat_diagnostics$reasons) == 0L,
+    identical(vapply(flat_diagnostics$notes, `[[`, '', 'code'),
+        'flat_outer_directions'),
+    grepl('flat along b', flat_diagnostics$notes[[1L]]$message, fixed=TRUE),
+    identical(codes(fake_fit(hessian_positive_definite=FALSE,
+        hessian_negative_directions=steep)), 'optimizer_stopped_short'),
+    identical(codes(fake_fit(hessian_positive_definite=FALSE,
+        hessian_negative_directions=rbind(flat, mixed))),
+        'indefinite_outer_hessian')
+)
+
+# The improvement left after a curvature assessment adds the Newton model's
+# prediction to the unresolved gradient times the widest parameter range.
+practical <- cdrgam:::.outer_practical_improvement
+assessment <- function(predicted, unresolved) list(diagnostics=list(
+    predicted_improvement=predicted, unresolved_gradient=unresolved,
+    bounded_quadratic_converged=TRUE))
+small <- practical(assessment(1e-4, 1e-4), c(-25, -25), c(25, 25), -2e5)
+large <- practical(assessment(1e-4, 0.01), c(-25, -25), c(25, 25), -2e5)
+scaled <- practical(assessment(1e-4, 0.01), c(-25, -25), c(25, 25), -2e5,
+    relative_tolerance=1e-5)
+stopifnot(
+    isTRUE(small$converged),
+    abs(small$improvement - (1e-4 + 1e-4 * 50)) < 1e-12,
+    small$threshold == 0.1,
+    !isTRUE(large$converged),
+    isTRUE(scaled$converged), scaled$threshold == 2,
+    is.null(practical(assessment(NA, 1e-4), c(-25, -25), c(25, 25), -2e5)),
+    is.null(practical(assessment(1e-4, 1e-4), c(-Inf, -25), c(25, 25), -2e5))
+)
+
+# At the criterion precision floor, an assessment that finds only an
+# immaterial improvement certifies convergence; a material one does not.
+assess_with <- function(unresolved) function(par, value, gradient, ...) list(
+    converged=FALSE, message='analytic Hessian found unresolved local improvement',
+    diagnostics=list(predicted_improvement=1e-4, unresolved_gradient=unresolved,
+        bounded_quadratic_converged=TRUE))
+certified <- cdrgam:::.safeguarded_outer_bfgs(
+    start, noisy, noisy_gradient, lower=c(-25, -25), upper=c(25, 25),
+    gradient_tolerance=1e-12, convergence_assessment=assess_with(1e-5)
+)
+uncertified <- cdrgam:::.safeguarded_outer_bfgs(
+    start, noisy, noisy_gradient, lower=c(-25, -25), upper=c(25, 25),
+    gradient_tolerance=1e-12, convergence_assessment=assess_with(0.1)
+)
+stopifnot(
+    identical(certified$convergence, 0L),
+    grepl('below the practical threshold', certified$message, fixed=TRUE),
+    !identical(uncertified$convergence, 0L)
+)

@@ -604,6 +604,37 @@
     max(1e-8, 1e-10 * (1 + abs(criterion)))
 }
 
+# Bounds the criterion improvement left after a curvature assessment: the
+# Newton model's predicted improvement over positive-curvature directions,
+# plus the unresolved gradient times the widest finite parameter range for
+# flat directions. Returns NULL when the bound cannot be formed.
+.outer_practical_improvement <- function(
+        assessment, lower, upper, criterion, relative_tolerance=NULL
+) {
+    diagnostics <- if (is.list(assessment)) assessment$diagnostics
+    predicted <- diagnostics$predicted_improvement
+    unresolved <- diagnostics$unresolved_gradient
+    span <- suppressWarnings(max(upper - lower))
+    if (!is.numeric(predicted) || length(predicted) != 1L ||
+            !is.finite(predicted) || !is.numeric(unresolved) ||
+            length(unresolved) != 1L || !is.finite(unresolved) ||
+            !is.finite(span) || !is.finite(criterion) ||
+            identical(diagnostics$bounded_quadratic_converged, FALSE)) {
+        return(NULL)
+    }
+    improvement <- max(0, predicted) + unresolved * span
+    threshold <- 0.1
+    if (is.numeric(relative_tolerance) && length(relative_tolerance) == 1L &&
+            is.finite(relative_tolerance)) {
+        threshold <- max(threshold, relative_tolerance * abs(criterion))
+    }
+    list(
+        converged=improvement <= threshold,
+        improvement=improvement,
+        threshold=threshold
+    )
+}
+
 # Experimental bounded, safeguarded dense-BFGS outer optimizer. Unlike
 .outer_directional_derivative_check <- function(
         parameters,
@@ -965,6 +996,31 @@
                     'curvature numerical-floor convergence reached'
                 }
             ))
+        }
+        # The assessment requires the remaining improvement to fall below
+        # the criterion's roundoff floor. When the optimizer can no longer
+        # measure progress, an improvement below the practical threshold is
+        # also accepted: max(0.1, relative_tolerance * |criterion|), the
+        # threshold fit diagnostics use for a stop before the optimum. Along
+        # flat directions the criterion changes at most linearly, so their
+        # improvement is bounded by the unresolved gradient times the widest
+        # parameter range.
+        practical <- .outer_practical_improvement(
+            assessment, lower, upper, value, relative_tolerance
+        )
+        if (!is.null(practical) && practical$converged) {
+            certified <- record
+            certified$event <- 'convergence_certified'
+            certified$step_type <- 'practical_certification'
+            certified$assessment <- assessment$diagnostics
+            certified$stagnation_reason <- reason
+            emit_progress(certified)
+            return(list(action='converged', message=paste0(
+                reason, '; the remaining improvement of at most ',
+                format(practical$improvement, digits=3),
+                ' is below the practical threshold of ',
+                format(practical$threshold, digits=3)
+            )))
         }
         can_recover <- recovery_resets < maximum_recovery_resets
         replacement <- if (is.list(assessment)) {

@@ -13,14 +13,19 @@
 #'   in `hessian_boundary`. The `optimizer_stopped_short` reason means the
 #'   reported optimum is not one: either a negative-curvature direction of the
 #'   interior Hessian lies along a single smoothing parameter (listed in
-#'   `hessian_negative_directions`), or, when the analytic Hessian was
+#'   `hessian_negative_directions`) and the criterion could fall along it by
+#'   more than the threshold below across the log smoothing-parameter range
+#'   (its `improvement_bound`), or, when the analytic Hessian was
 #'   computed, a Newton step would still lower the -2 REML criterion by more
 #'   than 0.1, or than the optimizer's relative tolerance times the
 #'   criterion when the fit records a larger one (`predicted_decrease`).
 #'   A sparse location-scale fit takes one Newton step with that Hessian
 #'   before reporting, keeps it only when the criterion decreases, and
 #'   records the result in `outer_curvature$newton_polish`. Negative curvature that mixes several
-#'   smoothing parameters is reported as `indefinite_outer_hessian`. Such a
+#'   smoothing parameters is reported as `indefinite_outer_hessian`.
+#'   Directions whose `improvement_bound` is within the threshold are
+#'   reported in a `flat_outer_directions` note instead: the criterion is
+#'   flat along them, and their smoothing parameters are weakly identified. Such a
 #'   fit also reports `newton_step_max`, the largest coordinate of that Newton
 #'   step on the log smoothing-parameter scale, and
 #'   `predicted_decrease_floor`, the smallest criterion change resolvable at
@@ -208,8 +213,19 @@ fit_diagnostics <- function(object) {
             )
         )
     }
+    flat_parameters <- character()
     if (identical(diagnostics$hessian_positive_definite, FALSE)) {
         directions <- diagnostics$hessian_negative_directions
+        # A direction along which the criterion could fall by at most the
+        # threshold across the whole log smoothing-parameter range is flat,
+        # not a missed optimum. Directions recorded without a bound count.
+        if (is.data.frame(directions) && nrow(directions) &&
+                'improvement_bound' %in% names(directions)) {
+            flat <- is.finite(directions$improvement_bound) &
+                directions$improvement_bound <= stopped_short_threshold
+            flat_parameters <- unique(directions$parameter[flat])
+            directions <- directions[!flat, , drop=FALSE]
+        }
         single <- if (is.data.frame(directions)) {
             directions$kind == 'single'
         } else logical()
@@ -225,7 +241,8 @@ fit_diagnostics <- function(object) {
                 )
             )
         }
-        if (!length(single) || !all(single)) {
+        if (!length(flat_parameters) && (!length(single) || !all(single)) ||
+                length(single) && !all(single)) {
             add_reason(
                 'indefinite_outer_hessian',
                 paste(
@@ -305,6 +322,19 @@ fit_diagnostics <- function(object) {
                 ) else '',
                 '. Effect inference treats these components as fixed; ',
                 'compare with boundary = "bound" to check sensitivity.'
+            )
+        )
+    }
+    if (length(flat_parameters)) {
+        notes[[length(notes) + 1L]] <- .cdrgam_diagnostic_reason(
+            'flat_outer_directions',
+            paste0(
+                'The -2 REML criterion is flat along ',
+                paste(flat_parameters, collapse=', '),
+                ': across the whole log smoothing-parameter range it could ',
+                'fall by at most ', format(stopped_short_threshold, digits=3),
+                '. These smoothing parameters are weakly identified by the ',
+                'data.'
             )
         )
     }

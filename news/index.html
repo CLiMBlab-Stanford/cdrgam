@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.0</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.1</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -32,6 +32,11 @@
       <small>Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/NEWS.md" class="external-link"><code>NEWS.md</code></a></small>
     </div>
 
+    <div class="section level2">
+<h2 class="pkg-version" data-toc-text="0.6.1" id="cdrgam-061">cdrgam 0.6.1<a class="anchor" aria-label="anchor" href="#cdrgam-061"></a></h2>
+<ul><li><p>A smoothing-parameter optimizer that can no longer measure progress, at the criterion’s precision floor or after its trust radius collapses, reports convergence when the analytic Hessian bounds the remaining improvement below max(0.1, relative tolerance times the criterion). Along flat directions the bound is the unresolved gradient times the widest parameter range. Before, such fits were reported as nonconverged even when the remaining improvement was about 10^-8 of the criterion.</p></li>
+<li><p><code><a href="../reference/fit_diagnostics.html">fit_diagnostics()</a></code> no longer reports <code>optimizer_stopped_short</code> for negative-curvature directions along which the criterion could fall by at most that threshold across the log smoothing-parameter range. It reports them in a <code>flat_outer_directions</code> note: those smoothing parameters are weakly identified. <code>hessian_negative_directions</code> records each direction’s <code>gradient</code> and <code>improvement_bound</code>. Before, eigenvalues of about -5e-10 were reported as a stop before the optimum.</p></li>
+</ul></div>
     <div class="section level2">
 <h2 class="pkg-version" data-toc-text="0.6.0" id="cdrgam-060">cdrgam 0.6.0<a class="anchor" aria-label="anchor" href="#cdrgam-060"></a></h2>
 <ul><li><p>The exact outer Hessian of a sparse <code>gaulss</code> fit computes its traces on a CUDA GPU when the suggested torch package sees one and the traces do not fit in memory as dense matrices. The option <code>cdrgam.device</code> selects <code>"auto"</code> (the default), <code>"cpu"</code>, or <code>"cuda"</code>. At 7,002 coefficients the dense CPU traces took 93 s and the GPU traces about 450 s, so the GPU replaces only the slower blocked CPU path. The Hessian records the seconds spent in each stage in <code>outer_curvature$timings</code>.</p></li>

@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.0</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.1</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -64,14 +64,19 @@ classified as on the boundary of their range; their profile bounds are
 in <code>hessian_boundary</code>. The <code>optimizer_stopped_short</code> reason means the
 reported optimum is not one: either a negative-curvature direction of the
 interior Hessian lies along a single smoothing parameter (listed in
-<code>hessian_negative_directions</code>), or, when the analytic Hessian was
+<code>hessian_negative_directions</code>) and the criterion could fall along it by
+more than the threshold below across the log smoothing-parameter range
+(its <code>improvement_bound</code>), or, when the analytic Hessian was
 computed, a Newton step would still lower the -2 REML criterion by more
 than 0.1, or than the optimizer's relative tolerance times the
 criterion when the fit records a larger one (<code>predicted_decrease</code>).
 A sparse location-scale fit takes one Newton step with that Hessian
 before reporting, keeps it only when the criterion decreases, and
 records the result in <code>outer_curvature$newton_polish</code>. Negative curvature that mixes several
-smoothing parameters is reported as <code>indefinite_outer_hessian</code>. Such a
+smoothing parameters is reported as <code>indefinite_outer_hessian</code>.
+Directions whose <code>improvement_bound</code> is within the threshold are
+reported in a <code>flat_outer_directions</code> note instead: the criterion is
+flat along them, and their smoothing parameters are weakly identified. Such a
 fit also reports <code>newton_step_max</code>, the largest coordinate of that Newton
 step on the log smoothing-parameter scale, and
 <code>predicted_decrease_floor</code>, the smallest criterion change resolvable at

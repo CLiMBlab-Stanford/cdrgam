@@ -1,3 +1,15 @@
+# cdrgam 0.6.2
+
+- A sparse fit's checkpoint no longer records the number of parallel
+  gradient workers, and checkpoints that do record it resume with any
+  count. Before, a fit resumed on a job that chose a different count from
+  its memory and cores was rejected as written for a different model.
+
+- A checkpoint written for a different model raises an error of class
+  `cdrgam_checkpoint_mismatch`, with the differing signature fields in
+  `fields`, so callers that use a checkpoint only as a warm start can fit
+  from the beginning instead.
+
 # cdrgam 0.6.1
 
 - A smoothing-parameter optimizer that can no longer measure progress, at

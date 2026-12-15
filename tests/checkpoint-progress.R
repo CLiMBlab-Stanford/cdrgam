@@ -323,10 +323,11 @@ mismatch <- tryCatch(
         checkpoint=checkpoint,
         sparse_control=list(gradient='exact', outer_optimizer='lbfgsb')
     ),
-    error=function(error) conditionMessage(error)
+    cdrgam_checkpoint_mismatch=function(error) error
 )
-stopifnot(grepl('does not match this model', mismatch, fixed=TRUE))
-stopifnot(grepl('Xty', mismatch, fixed=TRUE))
+stopifnot(inherits(mismatch, 'cdrgam_checkpoint_mismatch'))
+stopifnot(grepl('does not match this model', conditionMessage(mismatch), fixed=TRUE))
+stopifnot('Xty' %in% mismatch$fields)
 
 # Floating-point summaries may differ by rounding error between nodes, so a
 # resumed fit accepts them; structural or larger numeric changes are rejected.
@@ -989,3 +990,17 @@ unlink(c(
     trust_checkpoint,
     interrupted_trust_checkpoint
 ))
+
+# The number of gradient workers changes how a fit is computed, not its
+# result, so a checkpoint that records a different count still matches.
+differences <- cdrgam:::.checkpoint_signature_differences
+signature <- list(version=1L, optimizer=list(gradient_probes=12L,
+    gradient_workers=8L))
+stopifnot(
+    length(differences(signature, modifyList(signature,
+        list(optimizer=list(gradient_workers=5L))))) == 0L,
+    length(differences(signature, list(version=1L,
+        optimizer=list(gradient_probes=12L)))) == 0L,
+    identical(differences(signature, modifyList(signature,
+        list(optimizer=list(gradient_probes=6L)))), 'optimizer')
+)

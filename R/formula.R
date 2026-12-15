@@ -2200,7 +2200,10 @@ prepare_cdrgam <- function(
 #'   Reusing the path resumes an interrupted fit or skips an already completed
 #'   outer optimization. Sparse distributional fits checkpoint accepted outer
 #'   states and resume from the best retained smoothing parameters; the joint
-#'   factorization is reconstructed once on resume.
+#'   factorization is reconstructed once on resume. A checkpoint written for
+#'   a different model raises an error of class `cdrgam_checkpoint_mismatch`,
+#'   with the differing signature fields in `fields`. The number of parallel
+#'   gradient workers is not part of the signature.
 #' @param solver_trace Custom-backend progress reporting. `FALSE` or `0` is
 #'   silent; `TRUE` or `1` reports phases, improving solutions, and
 #'   trust-optimizer diagnostics; `2` reports every objective evaluation; and

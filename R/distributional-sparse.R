@@ -1830,12 +1830,62 @@
     solution[intersect(fields, names(solution))]
 }
 
+# Finds a step out of a saddle of the penalized gaulss objective along the
+# eigenvector of `hessian` with the most negative eigenvalue, signed to point
+# downhill. Step lengths from 16 down to 2^-12 are tried and the one with the
+# lowest objective is kept if it lowers the objective. Returns the new
+# coefficients, or NULL coefficients when no direction curves downward or no
+# step helps. The dense eigendecomposition is skipped above `maximum_dimension`
+# coefficients.
+.cdrgam_gaulss_saddle_step <- function(
+        hessian, gradient, coefficients, objective, value,
+        maximum_dimension=12000L
+) {
+    none <- list(coefficients=NULL, eigenvalue=NA_real_, step=NA_real_,
+        improvement=NA_real_)
+    if (nrow(hessian) > maximum_dimension) return(none)
+    decomposition <- tryCatch(
+        eigen(as.matrix(hessian), symmetric=TRUE),
+        error=function(error) NULL
+    )
+    if (is.null(decomposition)) return(none)
+    last <- length(decomposition$values)
+    eigenvalue <- decomposition$values[[last]]
+    none$eigenvalue <- eigenvalue
+    if (!is.finite(eigenvalue) || eigenvalue >= 0) return(none)
+    direction <- decomposition$vectors[, last]
+    if (sum(direction * gradient) > 0) direction <- -direction
+    dimensions <- lengths(coefficients)
+    split <- function(vector) list(
+        location=vector[seq_len(dimensions[['location']])],
+        scale=vector[dimensions[['location']] +
+            seq_len(dimensions[['scale']])]
+    )
+    current <- unlist(coefficients, use.names=FALSE)
+    best <- list(value=value, step=NA_real_, coefficients=NULL)
+    for (step in 2^(4:-12)) {
+        candidate <- split(current + step * direction)
+        candidate_value <- tryCatch(objective(candidate),
+            error=function(error) Inf)
+        if (is.finite(candidate_value) && candidate_value < best$value) {
+            best <- list(value=candidate_value, step=step,
+                coefficients=candidate)
+        }
+    }
+    list(
+        coefficients=best$coefficients,
+        eigenvalue=eigenvalue,
+        step=best$step,
+        improvement=value - best$value
+    )
+}
+
 .cdrgam_gaulss_sparse_fixed <- function(
         assemblies, smoothing_parameters, b, tolerance=1e-5,
         relative_tolerance=1e-8, maxit=200L, initial=NULL, cores=1L,
         moment_workers=NULL, schur_rank=6L,
         algorithm=c('auto', 'mixed', 'schur', 'alternating', 'joint'),
-        progress=NULL, checkpoint=NULL
+        progress=NULL, checkpoint=NULL, saddle_escapes=1L
 ) {
     notify <- function(event, ...) {
         if (is.function(progress)) progress(event, ...)
@@ -2106,6 +2156,9 @@
         as.integer(initial$anderson_acceptances)
     } else 0L
     maximum_damping <- 0
+    # Smallest line-search step size accepted, as a fraction of the proposed
+    # step; recorded for diagnostics only.
+    minimum_step_size <- 1
     factor_location <- retained_factors$location
     factor_scale <- retained_factors$scale
     factor_joint <- NULL
@@ -2672,6 +2725,7 @@
                 value <- candidate_value
                 accepted <- TRUE
                 accepted_step <- step_size * step_vector
+                minimum_step_size <- min(minimum_step_size, step_size)
                 break
             }
             step_size <- step_size / 2
@@ -2712,6 +2766,9 @@
                             seq_along(steps[[parameter]])
                         accepted_step[indices] <-
                             block_step_size * steps[[parameter]]
+                        minimum_step_size <- min(
+                            minimum_step_size, block_step_size
+                        )
                         break
                     }
                     block_step_size <- block_step_size / 2
@@ -2777,14 +2834,82 @@
     )
     joint_factor <- joint_factorization$factor
     maximum_damping <- max(maximum_damping, joint_factorization$damping)
+    # The penalized objective decrease a full Newton step would predict from
+    # the returned coefficients, half of g' H^-1 g with the observed Hessian.
+    # It is in objective units, so it does not depend on how coefficients are
+    # scaled. Recorded for diagnostics; it does not affect termination. When
+    # the Hessian needed damping to factor, it uses the damped Hessian.
+    final_gradient <- c(
+        observed$gradients$location +
+            as.numeric(penalties$location %*% coefficients$location),
+        observed$gradients$scale +
+            as.numeric(penalties$scale %*% coefficients$scale)
+    )
+    newton_decrement <- tryCatch(
+        sum(final_gradient * as.numeric(
+            .cdr_factor_solve(joint_factor, final_gradient)
+        )) / 2,
+        error=function(error) NA_real_
+    )
     notify(
         'solve complete',
         iterations=iteration,
         converged=converged,
         termination=termination,
         objective=format(value, digits=10),
-        gradient=format(gradient_norm, digits=5)
+        gradient=format(gradient_norm, digits=5),
+        final_gradient=format(max(abs(final_gradient)), digits=5),
+        newton_decrement=format(newton_decrement, digits=5),
+        minimum_step_size=format(minimum_step_size, digits=5),
+        final_damping=format(joint_factorization$damping, digits=5),
+        maximum_damping=format(maximum_damping, digits=5)
     )
+    # A Hessian that needs damping to factor is not positive definite, so
+    # the returned point is not a minimum: some direction still curves
+    # downward, and the damped log-determinant would misstate the Laplace
+    # criterion. The solve steps along the most negative curvature direction
+    # and continues. If it still ends damped, it reports no convergence, and
+    # the caller tries another start or rejects the evaluation.
+    escape <- NULL
+    if (joint_factorization$damping > 0 && saddle_escapes > 0L) {
+        escape <- .cdrgam_gaulss_saddle_step(
+            hessian, final_gradient, coefficients, objective, value
+        )
+        notify(
+            'saddle escape',
+            accepted=!is.null(escape$coefficients),
+            eigenvalue=format(escape$eigenvalue, digits=5),
+            step=format(escape$step, digits=5),
+            improvement=format(escape$improvement, digits=5)
+        )
+        if (!is.null(escape$coefficients)) {
+            continued <- .cdrgam_gaulss_sparse_fixed(
+                assemblies, smoothing_parameters, b, tolerance=tolerance,
+                relative_tolerance=relative_tolerance, maxit=maxit,
+                initial=escape$coefficients, cores=cores,
+                moment_workers=moment_workers, schur_rank=schur_rank,
+                algorithm=algorithm, progress=progress, checkpoint=checkpoint,
+                saddle_escapes=saddle_escapes - 1L
+            )
+            continued$iterations <- continued$iterations + iteration
+            continued$maximum_damping <- max(
+                continued$maximum_damping, maximum_damping
+            )
+            continued$saddle_escapes <- 1L + if (is.null(
+                continued$saddle_escapes
+            )) 0L else continued$saddle_escapes
+            return(continued)
+        }
+    }
+    if (joint_factorization$damping > 0) {
+        converged <- FALSE
+        termination <- 'indefinite Hessian'
+        notify(
+            'solve not converged',
+            termination=termination,
+            final_damping=format(joint_factorization$damping, digits=5)
+        )
+    }
     list(
         coefficients=unlist(coefficients, use.names=FALSE),
         parameter_coefficients=coefficients,
@@ -2808,6 +2933,10 @@
         gradient_norm=gradient_norm,
         termination=termination,
         step_norm=step_norm,
+        newton_decrement=newton_decrement,
+        minimum_step_size=minimum_step_size,
+        final_damping=joint_factorization$damping,
+        saddle_escapes=0L,
         directional_derivative=directional_derivative,
         best_line_search_change=best_line_search_change,
         step_mode=step_mode,
@@ -4385,6 +4514,9 @@
     cached_evaluation <- NULL
     best_parameters <- NULL
     best_evaluation <- NULL
+    # Inner solves retried from the best evaluation's solution after a warm
+    # start failed.
+    best_restarts <- 0L
     warm_solution <- NULL
     accepted_parameters <- NULL
     accepted_evaluation <- NULL
@@ -4759,6 +4891,18 @@
                 !isTRUE(fixed$solution$converged)) {
             fixed_failure(fixed)
         } else NULL
+        # A warm start that fails, including one that ends at a saddle, is
+        # retried from the solution of the best evaluation so far, then from
+        # the default start.
+        best_solution <- if (is.list(best_evaluation)) {
+            best_evaluation$solution
+        } else NULL
+        if (used_warm_start && !is.null(best_solution) &&
+                !identical(best_solution, initial_solution) &&
+                (is.null(fixed$solution) || !isTRUE(fixed$solution$converged))) {
+            best_restarts <<- best_restarts + 1L
+            fixed <- solve_fixed(best_solution)
+        }
         if (used_warm_start && (is.null(fixed$solution) ||
                 !isTRUE(fixed$solution$converged))) {
             cold_fallbacks <<- cold_fallbacks + 1L
@@ -4914,6 +5058,7 @@
             stochastic_score_evaluations=stochastic_score_evaluations,
             warm_starts=warm_starts,
             cold_fallbacks=cold_fallbacks,
+            best_restarts=best_restarts,
             score_plan=score_plan,
             stochastic_score_plan=stochastic_score_plan
         ))
@@ -5407,6 +5552,7 @@
         stochastic_score_evaluations=stochastic_score_evaluations,
         warm_starts=warm_starts,
         cold_fallbacks=cold_fallbacks,
+        best_restarts=best_restarts,
         score_plan=score_plan,
         stochastic_score_plan=stochastic_score_plan,
         efs_warmup=if (is.null(efs_warmup)) NULL else efs_warmup[c(
@@ -5886,6 +6032,7 @@
                 result$stochastic_score_evaluations,
             warm_starts=result$warm_starts,
             cold_fallbacks=result$cold_fallbacks,
+            best_restarts=result$best_restarts,
             score_plan=result$score_plan,
             stochastic_score_plan=result$stochastic_score_plan,
             efs_warmup=result$efs_warmup,
@@ -6010,6 +6157,7 @@
         stochastic_score_evaluations=result$stochastic_score_evaluations,
         warm_starts=result$warm_starts,
         cold_fallbacks=result$cold_fallbacks,
+        best_restarts=result$best_restarts,
         converged=output$converged
     )
     output

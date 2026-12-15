@@ -1,3 +1,18 @@
+# cdrgam (development version)
+
+- A sparse gaulss inner solve that ends where the joint Hessian needs
+  damping to factor steps once along its most negative eigenvector and
+  resumes. If the Hessian still needs damping, the solve reports an
+  indefinite Hessian instead of convergence. Before, the criterion used the
+  damped log-determinant, which could shift it by several hundred.
+
+- When a warm-started inner solve fails, the smoothing-parameter optimizer
+  retries from the best evaluation's solution before the default start, and
+  reports the number of such retries next to the cold-start fallbacks.
+
+- The inner solve reports its Newton decrement, smallest accepted step size,
+  and final damping.
+
 # cdrgam 0.6.2
 
 - A sparse fit's checkpoint no longer records the number of parallel

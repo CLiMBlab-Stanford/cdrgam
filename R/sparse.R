@@ -4081,7 +4081,6 @@
         gradient=gradient_requested,
         trace_method=trace_method_requested,
         gradient_probes=gradient_probes,
-        gradient_workers=gradient_workers,
         finite_difference_step=finite_difference_step,
         optimizer_maxit=optimizer_maxit,
         optimizer_adaptive_maxit=optimizer_adaptive_maxit,

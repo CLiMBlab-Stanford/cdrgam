@@ -101,7 +101,10 @@ older checkpoints without that state remain parameter-only warm starts.
 Reusing the path resumes an interrupted fit or skips an already completed
 outer optimization. Sparse distributional fits checkpoint accepted outer
 states and resume from the best retained smoothing parameters; the joint
-factorization is reconstructed once on resume.}
+factorization is reconstructed once on resume. A checkpoint written for
+a different model raises an error of class \code{cdrgam_checkpoint_mismatch},
+with the differing signature fields in \code{fields}. The number of parallel
+gradient workers is not part of the signature.}
 
 \item{solver_trace}{Custom-backend progress reporting. \code{FALSE} or \code{0} is
 silent; \code{TRUE} or \code{1} reports phases, improving solutions, and

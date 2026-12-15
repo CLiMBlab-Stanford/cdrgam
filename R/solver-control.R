@@ -210,13 +210,15 @@
         .checkpoint_signature_differences(state$model_signature, signature)
     } else 'checkpoint_version'
     if (length(differences)) {
-        stop(
-            'Checkpoint ', sQuote(path), ' does not match this model and ',
-            'cannot be resumed (differing fields: ',
-            paste(differences, collapse=', '), '). Supply a different path ',
-            'or remove the stale checkpoint.',
-            call.=FALSE
-        )
+        # The class lets callers that supplied the checkpoint only as a warm
+        # start discard it and fit from the beginning.
+        stop(structure(class=c('cdrgam_checkpoint_mismatch', 'error', 'condition'),
+            list(message=paste0(
+                'Checkpoint ', sQuote(path), ' does not match this model and ',
+                'cannot be resumed (differing fields: ',
+                paste(differences, collapse=', '), '). Supply a different path ',
+                'or remove the stale checkpoint.'
+            ), call=NULL, path=path, fields=differences)))
     }
     state$legacy <- FALSE
     state
@@ -232,9 +234,18 @@
 # Nested lists, such as the per-parameter signatures of distributional fits,
 # are compared element by element, and the summaries from
 # `.solver_numeric_signature()` inside them get the same tolerance.
+# Optimizer settings that change how a fit is computed but not its result.
+# Checkpoints written before they were dropped from the signature still
+# record them, so they are ignored when signatures are compared.
+.checkpoint_execution_fields <- c('gradient_workers')
+
 .checkpoint_signature_differences <- function(stored, current,
         tolerance=1e-10) {
     if (!is.list(stored) || !is.list(current)) return('model_signature')
+    for (field in .checkpoint_execution_fields) {
+        if (is.list(stored$optimizer)) stored$optimizer[[field]] <- NULL
+        if (is.list(current$optimizer)) current$optimizer[[field]] <- NULL
+    }
     summary_names <- c('length', 'finite', 'sum', 'absolute', 'square')
     close <- function(left, right) {
         identical(names(left), names(right)) &&

@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.1</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.2</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -32,6 +32,11 @@
       <small>Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/NEWS.md" class="external-link"><code>NEWS.md</code></a></small>
     </div>
 
+    <div class="section level2">
+<h2 class="pkg-version" data-toc-text="0.6.2" id="cdrgam-062">cdrgam 0.6.2<a class="anchor" aria-label="anchor" href="#cdrgam-062"></a></h2>
+<ul><li><p>A sparse fit’s checkpoint no longer records the number of parallel gradient workers, and checkpoints that do record it resume with any count. Before, a fit resumed on a job that chose a different count from its memory and cores was rejected as written for a different model.</p></li>
+<li><p>A checkpoint written for a different model raises an error of class <code>cdrgam_checkpoint_mismatch</code>, with the differing signature fields in <code>fields</code>, so callers that use a checkpoint only as a warm start can fit from the beginning instead.</p></li>
+</ul></div>
     <div class="section level2">
 <h2 class="pkg-version" data-toc-text="0.6.1" id="cdrgam-061">cdrgam 0.6.1<a class="anchor" aria-label="anchor" href="#cdrgam-061"></a></h2>
 <ul><li><p>A smoothing-parameter optimizer that can no longer measure progress, at the criterion’s precision floor or after its trust radius collapses, reports convergence when the analytic Hessian bounds the remaining improvement below max(0.1, relative tolerance times the criterion). Along flat directions the bound is the unresolved gradient times the widest parameter range. Before, such fits were reported as nonconverged even when the remaining improvement was about 10^-8 of the criterion.</p></li>

@@ -127,7 +127,10 @@ cdrgam(
   already completed outer optimization. Sparse distributional fits
   checkpoint accepted outer states and resume from the best retained
   smoothing parameters; the joint factorization is reconstructed once on
-  resume.
+  resume. A checkpoint written for a different model raises an error of
+  class `cdrgam_checkpoint_mismatch`, with the differing signature
+  fields in `fields`. The number of parallel gradient workers is not
+  part of the signature.
 
 - solver_trace:
 

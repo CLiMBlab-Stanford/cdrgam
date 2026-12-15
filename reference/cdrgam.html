@@ -17,7 +17,7 @@ compiled design will be reused across fits."></head><body>
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.1</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.2</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -165,7 +165,10 @@ older checkpoints without that state remain parameter-only warm starts.
 Reusing the path resumes an interrupted fit or skips an already completed
 outer optimization. Sparse distributional fits checkpoint accepted outer
 states and resume from the best retained smoothing parameters; the joint
-factorization is reconstructed once on resume.</p></dd>
+factorization is reconstructed once on resume. A checkpoint written for
+a different model raises an error of class <code>cdrgam_checkpoint_mismatch</code>,
+with the differing signature fields in <code>fields</code>. The number of parallel
+gradient workers is not part of the signature.</p></dd>
 
 
 <dt id="arg-solver-trace">solver_trace<a class="anchor" aria-label="anchor" href="#arg-solver-trace"></a></dt>

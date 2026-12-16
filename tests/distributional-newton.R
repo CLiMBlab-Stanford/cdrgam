@@ -188,3 +188,27 @@ accepted <- cdrgam:::.cdrgam_gaulss_newton_attempt(
     definite, penalties, gradients, dimensions
 )
 stopifnot(is.na(accepted$reason), !is.null(accepted$step))
+
+# A saddle step follows the most negative curvature direction downhill and
+# lowers the objective; at a minimum, where no direction curves downward, it
+# returns no step.
+saddle_step <- cdrgam:::.cdrgam_gaulss_saddle_step
+objective <- function(coefficients) {
+    x <- c(coefficients$location, coefficients$scale)
+    x[[1]]^2 / 2 - x[[2]]^2 / 2 + x[[2]]^4 / 4
+}
+start <- list(location=0.3, scale=0.05)
+saddle_hessian <- Matrix::Matrix(diag(c(1, -1 + 3 * 0.05^2)), sparse=TRUE)
+gradient <- c(0.3, -0.05 + 0.05^3)
+escaped <- saddle_step(saddle_hessian, gradient, start, objective,
+    objective(start))
+stopifnot(
+    !is.null(escaped$coefficients),
+    escaped$eigenvalue < 0,
+    escaped$improvement > 0,
+    escaped$coefficients$scale > start$scale,
+    abs(escaped$coefficients$location - start$location) < 1e-12
+)
+minimum <- saddle_step(Matrix::Matrix(diag(c(1, 2)), sparse=TRUE), c(0, 0),
+    list(location=0, scale=0), objective, 0)
+stopifnot(is.null(minimum$coefficients), minimum$eigenvalue > 0)

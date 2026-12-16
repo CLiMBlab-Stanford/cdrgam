@@ -1,4 +1,4 @@
-# cdrgam (development version)
+# cdrgam 0.6.3
 
 - A sparse gaulss inner solve that ends where the joint Hessian needs
   damping to factor steps once along its most negative eigenvector and
@@ -9,6 +9,13 @@
 - When a warm-started inner solve fails, the smoothing-parameter optimizer
   retries from the best evaluation's solution before the default start, and
   reports the number of such retries next to the cold-start fallbacks.
+
+- When the previous evaluation was not the best one so far, the inner solve
+  also starts from the best evaluation's solution and keeps the lower
+  penalized objective. Before, the criterion could move to a worse inner
+  minimum only because the previous evaluation had reached it. Fits report
+  the number of comparisons and replacements as `best_comparisons` and
+  `best_switches`.
 
 - The inner solve reports its Newton decrement, smallest accepted step size,
   and final damping.

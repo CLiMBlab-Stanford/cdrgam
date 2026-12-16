@@ -4517,6 +4517,8 @@
     # Inner solves retried from the best evaluation's solution after a warm
     # start failed.
     best_restarts <- 0L
+    best_comparisons <- 0L
+    best_switches <- 0L
     warm_solution <- NULL
     accepted_parameters <- NULL
     accepted_evaluation <- NULL
@@ -4902,6 +4904,33 @@
                 (is.null(fixed$solution) || !isTRUE(fixed$solution$converged))) {
             best_restarts <<- best_restarts + 1L
             fixed <- solve_fixed(best_solution)
+        } else if (used_warm_start && !is.null(best_solution) &&
+                !identical(best_solution, initial_solution)) {
+            # Inner minima depend on the start. When the warm start did not
+            # come from the best evaluation, the inner solve also starts from
+            # the best evaluation's solution, and the lower penalized
+            # objective is kept. This keeps the criterion from changing
+            # minima only because the previous evaluation reached another.
+            best_comparisons <<- best_comparisons + 1L
+            alternative <- solve_fixed(best_solution)
+            if (!is.null(alternative$solution) &&
+                    isTRUE(alternative$solution$converged) &&
+                    alternative$solution$objective <
+                        fixed$solution$objective -
+                        sqrt(.Machine$double.eps) *
+                            max(1, abs(fixed$solution$objective))) {
+                best_switches <<- best_switches + 1L
+                if (!is.null(reporter)) reporter$emit(
+                    2L,
+                    'outer inner minimum replaced',
+                    evaluation=evaluations,
+                    warm_objective=format(fixed$solution$objective, digits=10),
+                    best_start_objective=format(
+                        alternative$solution$objective, digits=10
+                    )
+                )
+                fixed <- alternative
+            }
         }
         if (used_warm_start && (is.null(fixed$solution) ||
                 !isTRUE(fixed$solution$converged))) {
@@ -5059,6 +5088,8 @@
             warm_starts=warm_starts,
             cold_fallbacks=cold_fallbacks,
             best_restarts=best_restarts,
+            best_comparisons=best_comparisons,
+            best_switches=best_switches,
             score_plan=score_plan,
             stochastic_score_plan=stochastic_score_plan
         ))
@@ -5553,6 +5584,8 @@
         warm_starts=warm_starts,
         cold_fallbacks=cold_fallbacks,
         best_restarts=best_restarts,
+        best_comparisons=best_comparisons,
+        best_switches=best_switches,
         score_plan=score_plan,
         stochastic_score_plan=stochastic_score_plan,
         efs_warmup=if (is.null(efs_warmup)) NULL else efs_warmup[c(
@@ -6033,6 +6066,8 @@
             warm_starts=result$warm_starts,
             cold_fallbacks=result$cold_fallbacks,
             best_restarts=result$best_restarts,
+            best_comparisons=result$best_comparisons,
+            best_switches=result$best_switches,
             score_plan=result$score_plan,
             stochastic_score_plan=result$stochastic_score_plan,
             efs_warmup=result$efs_warmup,
@@ -6158,6 +6193,8 @@
         warm_starts=result$warm_starts,
         cold_fallbacks=result$cold_fallbacks,
         best_restarts=result$best_restarts,
+        best_comparisons=result$best_comparisons,
+        best_switches=result$best_switches,
         converged=output$converged
     )
     output

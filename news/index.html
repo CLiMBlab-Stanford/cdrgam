@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.2</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.3</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -32,6 +32,13 @@
       <small>Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/NEWS.md" class="external-link"><code>NEWS.md</code></a></small>
     </div>
 
+    <div class="section level2">
+<h2 class="pkg-version" data-toc-text="0.6.3" id="cdrgam-063">cdrgam 0.6.3<a class="anchor" aria-label="anchor" href="#cdrgam-063"></a></h2>
+<ul><li><p>A sparse gaulss inner solve that ends where the joint Hessian needs damping to factor steps once along its most negative eigenvector and resumes. If the Hessian still needs damping, the solve reports an indefinite Hessian instead of convergence. Before, the criterion used the damped log-determinant, which could shift it by several hundred.</p></li>
+<li><p>When a warm-started inner solve fails, the smoothing-parameter optimizer retries from the best evaluation’s solution before the default start, and reports the number of such retries next to the cold-start fallbacks.</p></li>
+<li><p>When the previous evaluation was not the best one so far, the inner solve also starts from the best evaluation’s solution and keeps the lower penalized objective. Before, the criterion could move to a worse inner minimum only because the previous evaluation had reached it. Fits report the number of comparisons and replacements as <code>best_comparisons</code> and <code>best_switches</code>.</p></li>
+<li><p>The inner solve reports its Newton decrement, smallest accepted step size, and final damping.</p></li>
+</ul></div>
     <div class="section level2">
 <h2 class="pkg-version" data-toc-text="0.6.2" id="cdrgam-062">cdrgam 0.6.2<a class="anchor" aria-label="anchor" href="#cdrgam-062"></a></h2>
 <ul><li><p>A sparse fit’s checkpoint no longer records the number of parallel gradient workers, and checkpoints that do record it resume with any count. Before, a fit resumed on a job that chose a different count from its memory and cores was rejected as written for a different model.</p></li>

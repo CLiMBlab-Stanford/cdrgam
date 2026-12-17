@@ -46,19 +46,85 @@
     plan
 }
 
+# Memory that forked workers actually cost, measured in the workers and kept
+# per kind of parallel task. A forked worker shares its parent's pages until
+# it writes to them, so the operating system, and a Slurm memory limit,
+# charges it only for its private pages: what it allocates and what it
+# copies on write. Plans charge a worker 1.5 times the largest private size
+# measured for that task, and at least its estimated own allocation, which
+# replaces the conservative estimate once a measurement exists.
+.cdrgam_worker_memory <- new.env(parent=emptyenv())
+
+# Private resident bytes of the calling process, or NA where
+# /proc/self/smaps_rollup is unavailable.
+.cdrgam_private_bytes <- function() {
+    path <- '/proc/self/smaps_rollup'
+    lines <- tryCatch(readLines(path, warn=FALSE), error=function(error) NULL)
+    if (is.null(lines)) return(NA_real_)
+    lines <- grep('^Private_(Clean|Dirty):', lines, value=TRUE)
+    if (!length(lines)) return(NA_real_)
+    1024 * sum(as.numeric(sub('^[^:]+: *([0-9]+) kB.*$', '\\1', lines)))
+}
+
+.cdrgam_record_worker_bytes <- function(label, bytes) {
+    bytes <- bytes[is.finite(bytes)]
+    if (is.null(label) || !length(bytes)) return(invisible(NULL))
+    previous <- .cdrgam_worker_memory[[label]]
+    current <- max(bytes, if (is.null(previous)) 0 else previous)
+    assign(label, current, envir=.cdrgam_worker_memory)
+    invisible(current)
+}
+
+.cdrgam_measured_worker_bytes <- function(label) {
+    if (is.null(label)) return(NA_real_)
+    value <- .cdrgam_worker_memory[[label]]
+    if (is.null(value) || !is.finite(value) || value <= 0) NA_real_ else value
+}
+
+# parallel::mclapply over forked workers that also returns each worker's
+# private memory and records the largest under `label`. Elements that fail
+# are returned as mclapply returns them.
+.cdrgam_forked_lapply <- function(X, FUN, mc.cores, label=NULL,
+        mc.preschedule=TRUE, mc.set.seed=FALSE) {
+    output <- parallel::mclapply(
+        X,
+        function(element) list(
+            value=FUN(element),
+            private_bytes=.cdrgam_private_bytes()
+        ),
+        mc.cores=mc.cores,
+        mc.preschedule=mc.preschedule,
+        mc.set.seed=mc.set.seed
+    )
+    measured <- vapply(output, function(part) {
+        if (is.list(part) && is.numeric(part$private_bytes)) {
+            part$private_bytes
+        } else NA_real_
+    }, numeric(1))
+    .cdrgam_record_worker_bytes(label, measured)
+    lapply(output, function(part) {
+        if (is.list(part) && identical(names(part), c('value', 'private_bytes'))) {
+            part$value
+        } else part
+    })
+}
+
 # Limits parallel workers so that their memory fits the available budget.
 # Workers are forked copies of the calling process; once a child's garbage
 # collector writes to inherited objects, the operating system copies those
 # pages. R's collector sets a mark bit in every live object it visits, so one
-# full collection in a child can copy nearly all of its parent. Each worker is
-# therefore charged `per_worker_bytes`, the memory it allocates itself, plus
-# `fork_fraction` of the parent's resident memory `parent_bytes`.
+# full collection in a child can copy nearly all of its parent. Until a
+# worker of the same `label` has been measured, each worker is therefore
+# charged `per_worker_bytes`, the memory it allocates itself, plus
+# `fork_fraction` of the parent's resident memory `parent_bytes`. After a
+# measurement, it is charged 1.5 times the measured private memory, and at
+# least `per_worker_bytes`.
 .cdrgam_memory_parallel_plan <- function(
         cores, tasks, workers=NULL, per_worker_bytes,
         memory_fraction=0.5, reserve_bytes=512 * 1024^2,
         memory=.cdrgam_memory_availability(),
         parent_bytes=.cdrgam_proc_memory('VmRSS'),
-        fork_fraction=1
+        fork_fraction=1, label=NULL
 ) {
     plan <- .cdrgam_parallel_plan(cores, tasks, workers)
     requested_workers <- plan$workers
@@ -88,7 +154,11 @@
             parent_bytes > 0) {
         fork_fraction * parent_bytes
     } else 0
-    charged_bytes <- per_worker_bytes + inherited_bytes
+    measured_bytes <- .cdrgam_measured_worker_bytes(label)
+    charged_bytes <- if (is.finite(measured_bytes)) {
+        inherited_bytes <- 0
+        max(1.5 * measured_bytes, per_worker_bytes)
+    } else per_worker_bytes + inherited_bytes
     memory_workers <- if (is.finite(budget)) {
         max(1L, floor(budget / charged_bytes))
     } else plan$workers
@@ -99,6 +169,10 @@
     plan$per_worker_bytes <- as.numeric(per_worker_bytes)
     plan$inherited_worker_bytes <- as.numeric(inherited_bytes)
     plan$charged_worker_bytes <- as.numeric(charged_bytes)
+    plan$measured_worker_bytes <- as.numeric(measured_bytes)
+    plan$worker_bytes_source <- if (is.finite(measured_bytes)) {
+        'measured'
+    } else 'estimated'
     plan$memory_workers <- as.integer(memory_workers)
     plan$memory_limited <- plan$workers < requested_workers
     plan$memory_fraction <- memory_fraction

@@ -1,3 +1,22 @@
+# cdrgam 0.6.4
+
+- Sparse gaulss factorizations call CHOLMOD directly instead of through
+  `Matrix::Cholesky` and `Matrix::update`. In Matrix 1.7-6 to 1.7-8, those
+  functions do not free the partial factor when they stop on a matrix that
+  is not positive definite. The gaulss damping ladder fails such attempts
+  routinely, so a fit grew by one to five gigabytes per inner solve and ran
+  out of memory at 160 to 270 GB. A failed attempt now frees its factor.
+
+- The gaulss Newton step keeps the supernodal type of the factor it reuses
+  and lets CHOLMOD choose the type of a new factor. On the nearly dense
+  gaulss systems, a supernodal factorization takes about a tenth of the time
+  of a simplicial one, and inner iterations take about a third as long.
+
+- Parallel gaulss moment passes measure the private memory of their forked
+  workers and plan the number of workers from that measurement. Before,
+  each worker was charged the parent's whole resident memory, which
+  limited a fit with an 18 GB parent to two workers in a 128 GB job.
+
 # cdrgam 0.6.3
 
 - A sparse gaulss inner solve that ends where the joint Hessian needs

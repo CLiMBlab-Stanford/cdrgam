@@ -130,3 +130,43 @@ growth <- cdrgam:::.cdrgam_measure_peak_growth({
 })
 stopifnot(growth$value == 64 * 1024^2 / 8)
 if (is.finite(growth$bytes)) stopifnot(growth$bytes >= 32 * 1024^2)
+
+# A measured worker is charged 1.5 times its private memory instead of the
+# parent's resident memory, and never less than its estimated allocation.
+local({
+    memory <- cdrgam:::.cdrgam_worker_memory
+    on.exit(rm(list=ls(memory), envir=memory))
+    synthetic <- list(source='synthetic', available_bytes=20 * 1024^3)
+    plan <- function(per_worker) memory_parallel_plan(
+        8L, 8L, per_worker_bytes=per_worker, memory_fraction=1,
+        reserve_bytes=0, memory=synthetic, parent_bytes=16 * 1024^3,
+        label='test_task'
+    )
+    forked <- .Platform$OS.type != 'windows'
+    estimated <- plan(1024^2)
+    stopifnot(estimated$workers == 1L,
+        identical(estimated$worker_bytes_source, 'estimated'))
+    cdrgam:::.cdrgam_record_worker_bytes('test_task', c(2 * 1024^3, NA))
+    cdrgam:::.cdrgam_record_worker_bytes('test_task', 1024^3)
+    stopifnot(cdrgam:::.cdrgam_measured_worker_bytes('test_task') == 2 * 1024^3)
+    measured <- plan(1024^2)
+    floored <- plan(5 * 1024^3)
+    # Windows has no forked workers, so every plan there has one worker.
+    stopifnot(
+        identical(measured$worker_bytes_source, 'measured'),
+        measured$charged_worker_bytes == 3 * 1024^3,
+        measured$memory_workers == 6L,
+        measured$workers == if (forked) 6L else 1L,
+        floored$charged_worker_bytes == 5 * 1024^3,
+        floored$workers == if (forked) 4L else 1L
+    )
+    if (forked) {
+        parts <- cdrgam:::.cdrgam_forked_lapply(
+            1:4, function(i) i^2, mc.cores=2L, label='test_forked'
+        )
+        stopifnot(identical(parts, as.list((1:4)^2)))
+        if (file.exists('/proc/self/smaps_rollup')) {
+            stopifnot(cdrgam:::.cdrgam_measured_worker_bytes('test_forked') > 0)
+        }
+    }
+})

@@ -126,17 +126,37 @@
     Matrix::forceSymmetric(penalty, uplo='U')
 }
 
-.cdrgam_sparse_factor <- function(system, supernodal, previous=NULL) {
-    if (!is.null(previous)) {
-        updated <- tryCatch(
-            Matrix::update(previous, system),
-            error=function(error) NULL
+# Factors `system + shift * I` with CHOLMOD and returns a CHMfactor, or NULL
+# when the matrix is not positive definite. `supernodal` may be NA, which
+# lets CHOLMOD choose; a `previous` factor keeps its own type. Matrix::Cholesky and
+# Matrix::update leak the partial factor when they stop on such a matrix
+# (Matrix 1.7-6 to 1.7-8), and the gaulss damping ladder fails routinely, so
+# a solve grew by gigabytes; the C routine frees it instead. A `previous`
+# factor of a matrix with the same pattern supplies the ordering and
+# symbolic analysis.
+.cdrgam_cholmod_factor <- function(system, supernodal, shift=0,
+        previous=NULL) {
+    if (!methods::is(system, 'dsCMatrix')) {
+        system <- methods::as(
+            methods::as(Matrix::forceSymmetric(system), 'CsparseMatrix'),
+            'dMatrix'
         )
-        if (!is.null(updated)) return(updated)
     }
-    Matrix::Cholesky(
-        system, perm=TRUE, LDL=FALSE, super=isTRUE(supernodal)
+    .Call(cdrgam_cholmod_factor, system, as.logical(supernodal),
+        as.numeric(shift), previous)
+}
+
+.cdrgam_sparse_factor <- function(system, supernodal, previous=NULL,
+        shift=0) {
+    factor <- if (!is.null(previous)) tryCatch(
+        .cdrgam_cholmod_factor(system, supernodal, shift, previous),
+        error=function(error) NULL
     )
+    if (is.null(factor)) {
+        factor <- .cdrgam_cholmod_factor(system, supernodal, shift)
+    }
+    if (is.null(factor)) stop('The system is not positive definite')
+    factor
 }
 
 .cdrgam_gaulss_step_factor <- function(system, supernodal, previous=NULL) {
@@ -155,11 +175,10 @@
             1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1e-1, 1, 10
         )) {
         damping <- relative * diagonal_scale
-        adjusted <- Matrix::forceSymmetric(
-            system + Matrix::Diagonal(nrow(system), x=damping),
-            uplo='U'
+        factor <- tryCatch(
+            .cdrgam_sparse_factor(system, supernodal, shift=damping),
+            error=function(error) NULL
         )
-        factor <- attempt(adjusted)
         if (!is.null(factor)) {
             return(list(factor=factor, damping=damping))
         }
@@ -445,12 +464,11 @@
     }
     parts <- if (workers > 1L && .Platform$OS.type != 'windows') {
         .cdrgam_with_blas_threads(blas_threads, suppressWarnings(
-            parallel::mclapply(
+            .cdrgam_forked_lapply(
                 groups,
                 evaluate,
                 mc.cores=workers,
-                mc.preschedule=TRUE,
-                mc.set.seed=FALSE
+                label='gaulss_moments'
             )
         ))
     } else lapply(groups, evaluate)
@@ -1651,10 +1669,12 @@
     solved <- function(step) all(is.finite(step)) && sqrt(sum(
         (as.numeric(hessian %*% step) + gradient)^2
     )) <= 1e-8 * max(1, sqrt(sum(gradient^2)))
-    factor <- if (!is.null(previous)) attempt(Matrix::update(previous, hessian))
+    factor <- if (!is.null(previous)) attempt(
+        .cdrgam_cholmod_factor(hessian, NA, previous=previous)
+    )
     step <- if (!is.null(factor)) solve(factor)
     if (is.null(factor) || !solved(step)) {
-        factor <- attempt(Matrix::Cholesky(hessian, perm=TRUE, LDL=FALSE))
+        factor <- attempt(.cdrgam_cholmod_factor(hessian, NA))
         if (is.null(factor)) return(refuse('not positive definite'))
         step <- solve(factor)
     }
@@ -1972,7 +1992,12 @@
         min(requested_moment_workers, as.integer(initial$moment_workers))
     } else 1L
     calibrate_moment_workers <- function(moments, output_multiplier=1) {
-        if (resolved_moment_workers > 1L || requested_moment_workers <= 1L) {
+        # Without a measurement the plan is calibrated once; a measurement of
+        # the workers' private memory replaces the estimate, so the plan is
+        # revised after every parallel moments pass.
+        measured <- is.finite(.cdrgam_measured_worker_bytes('gaulss_moments'))
+        if (requested_moment_workers <= 1L ||
+                (resolved_moment_workers > 1L && !measured)) {
             return(invisible(resolved_moment_workers))
         }
         output_bytes <- sum(vapply(
@@ -1986,7 +2011,8 @@
             workers=requested_moment_workers,
             per_worker_bytes=max(1, 2 * output_bytes),
             memory_fraction=0.35,
-            reserve_bytes=1024^3
+            reserve_bytes=1024^3,
+            label='gaulss_moments'
         )
         resolved_moment_workers <<- plan$workers
         invisible(resolved_moment_workers)

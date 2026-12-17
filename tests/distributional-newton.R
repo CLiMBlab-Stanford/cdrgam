@@ -212,3 +212,57 @@ stopifnot(
 minimum <- saddle_step(Matrix::Matrix(diag(c(1, 2)), sparse=TRUE), c(0, 0),
     list(location=0, scale=0), objective, 0)
 stopifnot(is.null(minimum$coefficients), minimum$eigenvalue > 0)
+
+local({
+    # The CHOLMOD wrapper factors positive definite systems, returns NULL
+    # for indefinite ones, applies a diagonal shift, and reuses a previous
+    # factor's analysis; the damped gaulss factorization still succeeds.
+    core <- asNamespace('cdrgam')
+    set.seed(3)
+    A <- Matrix::rsparsematrix(60, 60, 0.1)
+    positive <- Matrix::forceSymmetric(
+        Matrix::crossprod(A) + Matrix::Diagonal(60, 1), uplo='U'
+    )
+    indefinite <- Matrix::forceSymmetric(
+        positive - Matrix::Diagonal(60, 0.5 * stats::median(Matrix::diag(positive))),
+        uplo='U'
+    )
+    rhs <- seq_len(60) / 60
+    for (supernodal in c(TRUE, FALSE)) {
+        factor <- core$.cdrgam_cholmod_factor(positive, supernodal)
+        stopifnot(inherits(factor, 'CHMfactor'))
+        stopifnot(max(abs(
+            as.numeric(Matrix::solve(factor, rhs)) -
+                as.numeric(solve(as.matrix(positive), rhs))
+        )) < 1e-8)
+        stopifnot(abs(
+            as.numeric(Matrix::determinant(factor, sqrt=FALSE)$modulus) -
+                as.numeric(determinant(as.matrix(positive))$modulus)
+        ) < 1e-8)
+        stopifnot(is.null(core$.cdrgam_cholmod_factor(indefinite, supernodal)))
+        reused <- core$.cdrgam_cholmod_factor(
+            positive * 2, supernodal, previous=factor
+        )
+        stopifnot(max(abs(
+            as.numeric(Matrix::solve(reused, rhs)) -
+                as.numeric(Matrix::solve(factor, rhs)) / 2
+        )) < 1e-8)
+        shift <- 3 * stats::median(Matrix::diag(positive))
+        shifted <- core$.cdrgam_cholmod_factor(indefinite, supernodal, shift)
+        stopifnot(max(abs(
+            as.numeric(Matrix::solve(shifted, rhs)) -
+                as.numeric(solve(as.matrix(indefinite) + diag(shift, 60), rhs))
+        )) < 1e-8)
+    }
+    supernodal_factor <- core$.cdrgam_cholmod_factor(positive, TRUE)
+    kept <- core$.cdrgam_cholmod_factor(
+        positive, FALSE, previous=supernodal_factor
+    )
+    stopifnot(inherits(kept, 'dCHMsuper'))
+    stopifnot(inherits(core$.cdrgam_cholmod_factor(positive, NA), 'CHMfactor'))
+    stopifnot(length(indefinite@factors) == 0L)
+    exact <- core$.cdrgam_gaulss_step_factor(positive, TRUE)
+    stopifnot(exact$damping == 0)
+    damped <- core$.cdrgam_gaulss_step_factor(indefinite, TRUE)
+    stopifnot(damped$damping > 0, inherits(damped$factor, 'CHMfactor'))
+})

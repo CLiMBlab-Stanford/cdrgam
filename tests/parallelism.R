@@ -142,6 +142,7 @@ local({
         reserve_bytes=0, memory=synthetic, parent_bytes=16 * 1024^3,
         label='test_task'
     )
+    forked <- .Platform$OS.type != 'windows'
     estimated <- plan(1024^2)
     stopifnot(estimated$workers == 1L,
         identical(estimated$worker_bytes_source, 'estimated'))
@@ -149,12 +150,17 @@ local({
     cdrgam:::.cdrgam_record_worker_bytes('test_task', 1024^3)
     stopifnot(cdrgam:::.cdrgam_measured_worker_bytes('test_task') == 2 * 1024^3)
     measured <- plan(1024^2)
-    stopifnot(measured$workers == 6L,
-        identical(measured$worker_bytes_source, 'measured'),
-        measured$charged_worker_bytes == 3 * 1024^3)
     floored <- plan(5 * 1024^3)
-    stopifnot(floored$workers == 4L)
-    if (.Platform$OS.type != 'windows') {
+    # Windows has no forked workers, so every plan there has one worker.
+    stopifnot(
+        identical(measured$worker_bytes_source, 'measured'),
+        measured$charged_worker_bytes == 3 * 1024^3,
+        measured$memory_workers == 6L,
+        measured$workers == if (forked) 6L else 1L,
+        floored$charged_worker_bytes == 5 * 1024^3,
+        floored$workers == if (forked) 4L else 1L
+    )
+    if (forked) {
         parts <- cdrgam:::.cdrgam_forked_lapply(
             1:4, function(i) i^2, mc.cores=2L, label='test_forked'
         )

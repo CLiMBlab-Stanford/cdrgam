@@ -28,9 +28,12 @@ more than the threshold below across the log smoothing-parameter range
 computed, a Newton step would still lower the -2 REML criterion by more
 than 0.1, or than the optimizer's relative tolerance times the
 criterion when the fit records a larger one (\code{predicted_decrease}).
-A sparse location-scale fit takes one Newton step with that Hessian
-before reporting, keeps it only when the criterion decreases, and
-records the result in \code{outer_curvature$newton_polish}. Negative curvature that mixes several
+A sparse location-scale fit continues from the optimizer's endpoint
+with up to ten safeguarded Newton steps on the exact Hessian,
+recomputed after each accepted step and following negative curvature
+downhill, until the predicted decrease is within this threshold. It
+reports the curvature at the final point and records the steps in
+\code{outer_curvature$newton_polish}. Negative curvature that mixes several
 smoothing parameters is reported as \code{indefinite_outer_hessian}.
 Directions whose \code{improvement_bound} is within the threshold are
 reported in a \code{flat_outer_directions} note instead: the criterion is

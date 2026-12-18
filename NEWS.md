@@ -1,3 +1,19 @@
+# cdrgam 0.6.5
+
+- The gaulss Newton refinement at the end of a fit takes up to ten
+  safeguarded Newton steps on the exact outer Hessian, recomputing it after
+  each accepted step, and follows a direction of negative curvature when the
+  Hessian is indefinite. Before, it took one step and only when the Hessian
+  was positive definite, so a fit that stopped near a saddle point stayed
+  there.
+
+- Forked workers that form the likelihood derivatives of the exact gaulss
+  outer Hessian, and the workers of its blocked trace path, use one BLAS
+  thread each. With the parent's BLAS threads, the workers oversubscribed
+  the cores: on a system with 1,402 coefficients and 52 smoothing
+  parameters, the likelihood derivatives took 235 s on 8 cores and now take
+  20 s.
+
 # cdrgam 0.6.4
 
 - Sparse gaulss factorizations call CHOLMOD directly instead of through

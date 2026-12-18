@@ -3795,16 +3795,23 @@
             else split
         })
         names(splits) <- names(cached_design)
+        # Each forked worker uses one BLAS thread. Workers that inherit the
+        # parent's BLAS threads oversubscribe the cores: on a 1,402-column
+        # gaulss system with 52 directions and 8 workers, this stage took
+        # 235 s with inherited threads and 20 s with one thread per worker.
         evaluate <- function(index) {
             d_location <- direction$location[, index]
             d_scale <- direction$scale[, index]
-            blocks <- .cdrgam_gaulss_weighted_blocks(
-                splits$location, splits$scale,
-                location_scale_weight * d_scale,
-                cross_location_weight * d_location +
-                    cross_scale_weight * d_scale,
-                -scale_residual_weight * d_location +
-                    scale_q_weight * q * d_scale
+            blocks <- .cdrgam_with_blas_threads(
+                1L,
+                .cdrgam_gaulss_weighted_blocks(
+                    splits$location, splits$scale,
+                    location_scale_weight * d_scale,
+                    cross_location_weight * d_location +
+                        cross_scale_weight * d_scale,
+                    -scale_residual_weight * d_location +
+                        scale_q_weight * q * d_scale
+                )
             )
             Matrix::forceSymmetric(rbind(
                 cbind(blocks$location, blocks$cross),
@@ -5979,9 +5986,21 @@
     }
     if (!is.null(result$evaluate) &&
             identical(outer_curvature$status, 'computed')) {
+        curvature_at <- function(log_sp) {
+            evaluation <- result$evaluate(log_sp, need_score=TRUE)
+            if (is.null(evaluation$solution)) return(NULL)
+            local <- .cdrgam_gaulss_outer_curvature(
+                assemblies, evaluation$solution, family,
+                list(gradient=evaluation$score, value=evaluation$criterion),
+                control, reporter=reporter
+            )
+            if (!identical(local$status, 'computed')) return(NULL)
+            list(gradient=as.numeric(evaluation$score), hessian=unname(local$hessian),
+                curvature=local, evaluation=evaluation)
+        }
         polish <- .cdrgam_gaulss_newton_polish(
             result$evaluate, outer_curvature, result$optimization,
-            result$bounds, control, reporter=reporter
+            result$bounds, control, curvature_at, reporter=reporter
         )
         if (isTRUE(polish$accepted)) {
             solution <- polish$evaluation$solution
@@ -5998,12 +6017,8 @@
                 result$optimization
             )
         }
+        if (!is.null(polish$curvature)) outer_curvature <- polish$curvature
         outer_curvature$newton_polish <- polish$record
-        if (!is.null(polish$newton)) {
-            outer_curvature$predicted_decrease <-
-                polish$newton$predicted_decrease
-            outer_curvature$newton_step_max <- polish$newton$newton_step_max
-        }
     }
     result$evaluate <- NULL
     result$finish_checkpoint <- NULL
@@ -6954,7 +6969,9 @@ summary.cdrgam_distributional_sparse <- function(
         groups <- split(seq_along(blocks), rep_len(seq_len(trace_workers),
             length(blocks)))
         run_group <- function(group) {
-            Reduce(`+`, lapply(blocks[group], block_gram))
+            .cdrgam_with_blas_threads(
+                1L, Reduce(`+`, lapply(blocks[group], block_gram))
+            )
         }
         parts <- if (trace_workers > 1L && .Platform$OS.type != 'windows') {
             parallel::mclapply(groups, run_group, mc.cores=trace_workers,
@@ -7014,38 +7031,57 @@ summary.cdrgam_distributional_sparse <- function(
     output
 }
 
-# Takes one safeguarded Newton step on the free log smoothing parameters
-# with the exact outer Hessian computed at the BFGS endpoint, so a fit that
-# met the relative stop rule in a flat valley still reaches the quadratic
-# optimum. Parameters on a boundary or with negligible curvature stay fixed.
-# The step is halved until the criterion decreases and is kept only then.
-# After an accepted step the Hessian is not recomputed: the predicted
-# decrease reported afterwards uses the new gradient with the endpoint
-# Hessian, which `hessian_point` records.
+# Continues the smoothing-parameter optimization from the BFGS endpoint with
+# safeguarded Newton steps on the exact outer Hessian, so a fit that met the
+# relative gradient rule in a flat valley or near a saddle still reaches an
+# optimum. `curvature_at(log_sp)` evaluates the fit at `log_sp` and returns
+# its exact `gradient`, `hessian`, `evaluation`, and curvature summary, or
+# NULL; the endpoint `curvature` is reused for the first step. Each step
+# uses the Hessian with eigenvalues replaced by their absolute values, so
+# negative curvature still gives a descent direction, and follows the most
+# negative eigenvector when the gradient is negligible. Parameters on a
+# boundary or with negligible curvature stay fixed. The refinement stops
+# when the predicted decrease is below the threshold at which the fit
+# diagnostics report a stopped optimizer, max(0.1, relative tolerance times
+# the criterion), and the free Hessian is positive definite, or after
+# `max_steps` steps. The returned curvature is computed at the final point.
 .cdrgam_gaulss_newton_polish <- function(
-        evaluate, curvature, optimization, bounds, control, reporter=NULL
+        evaluate, curvature, optimization, bounds, control, curvature_at,
+        reporter=NULL, max_steps=10L
 ) {
     if (isTRUE(optimization$newton_polished)) {
         return(list(accepted=FALSE, record=list(status='already_polished')))
     }
     log_sp <- as.numeric(optimization$par)
-    hessian <- unname(curvature$hessian)
     gradient <- as.numeric(optimization$gradient)
     if (!length(log_sp) || length(gradient) != length(log_sp) ||
-            !isTRUE(curvature$positive_definite)) {
+            is.null(curvature$hessian)) {
         return(list(accepted=FALSE, record=list(status='not_applicable')))
     }
     rtol <- control$optimizer_relative_tolerance
-    tolerance <- if (is.null(rtol)) 1e-3 else {
-        max(1e-3, rtol * abs(optimization$value))
+    tolerance <- if (is.null(rtol)) 0.1 else {
+        max(0.1, rtol * abs(optimization$value))
     }
     lower <- rep_len(as.numeric(bounds$lower), length(log_sp))
     upper <- rep_len(as.numeric(bounds$upper), length(log_sp))
+    # The latest curvature, keyed by its log smoothing parameters, so the
+    # endpoint Hessian and the Hessian at the final point are not recomputed.
+    latest <- list(
+        log_sp=log_sp,
+        value=list(gradient=gradient, hessian=unname(curvature$hessian),
+            curvature=curvature, evaluation=NULL)
+    )
+    local_curvature <- function(parameters) {
+        if (!identical(as.numeric(parameters), latest$log_sp)) {
+            computed <- curvature_at(parameters)
+            if (is.null(computed)) return(NULL)
+            latest <<- list(log_sp=as.numeric(parameters), value=computed)
+        }
+        latest$value
+    }
     refinement <- .sparse_newton_refinement(
         objective=function(parameters) evaluate(parameters)$criterion,
-        curvature=function(parameters) list(
-            gradient=gradient, hessian=hessian
-        ),
+        curvature=local_curvature,
         log_sp=log_sp,
         value=optimization$value,
         lower=lower,
@@ -7053,20 +7089,23 @@ summary.cdrgam_distributional_sparse <- function(
         boundary=function(hessian, log_sp) .sparse_outer_hessian_boundary(
             hessian, log_sp, curvature_tolerance=0.05, log_sp_threshold=8
         ),
-        max_steps=1L,
+        max_steps=max_steps,
         tolerance=tolerance,
         reporter=reporter
     )
     record <- list(
-        status=if (refinement$improved) 'accepted' else refinement$status,
+        status=refinement$status,
+        improved=refinement$improved,
+        steps=length(refinement$steps),
         tolerance=tolerance,
         criterion_before=optimization$value,
         criterion_after=refinement$value,
-        hessian_point='endpoint'
+        hessian_point='final'
     )
     if (!refinement$improved) return(list(accepted=FALSE, record=record))
-    evaluation <- evaluate(refinement$log_sp, need_score=TRUE)
-    if (is.null(evaluation$solution) ||
+    final <- local_curvature(refinement$log_sp)
+    evaluation <- if (is.null(final)) NULL else final$evaluation
+    if (is.null(evaluation) || is.null(evaluation$solution) ||
             !(evaluation$criterion < optimization$value)) {
         record$status <- 'rejected_on_reevaluation'
         return(list(accepted=FALSE, record=record))
@@ -7085,28 +7124,20 @@ summary.cdrgam_distributional_sparse <- function(
             !identical(updated$convergence, 0L)) {
         updated$convergence <- 0L
         updated$message <- paste0(
-            updated$message, '; Newton polish reached the outer tolerance'
+            updated$message, '; Newton refinement reached the outer tolerance'
         )
     }
     record$criterion_after <- evaluation$criterion
     record$step_max <- max(abs(updated$par - log_sp))
-    boundary <- .sparse_outer_hessian_boundary(
-        hessian, updated$par, curvature_tolerance=0.05, log_sp_threshold=8
-    )
-    interior <- setdiff(seq_along(log_sp), boundary)
-    newton <- if (length(interior)) .sparse_newton_summary(
-        hessian[interior, interior, drop=FALSE], updated$gradient[interior],
-        updated$value
-    )
     if (!is.null(reporter)) reporter$emit(
-        1L, event='Newton polish accepted',
+        1L, event='Newton refinement finished',
+        status=refinement$status,
+        steps=length(refinement$steps),
         decrease=format(optimization$value - evaluation$criterion, digits=5),
-        predicted_decrease=if (is.null(newton)) 'none' else {
-            format(newton$predicted_decrease, digits=5)
-        }
+        predicted_decrease=format(final$curvature$predicted_decrease, digits=5)
     )
     list(accepted=TRUE, evaluation=evaluation, optimization=updated,
-        newton=newton, record=record)
+        curvature=final$curvature, record=record)
 }
 
 # The exact outer Hessian at the reported REML optimum of a sparse gaulss

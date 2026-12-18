@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.4</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.5</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -29,9 +29,14 @@
   <main id="main" class="col-md-9"><div class="page-header">
 
       <h1>Changelog</h1>
-      <small>Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/main/NEWS.md" class="external-link"><code>NEWS.md</code></a></small>
+      <small>Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/NEWS.md" class="external-link"><code>NEWS.md</code></a></small>
     </div>
 
+    <div class="section level2">
+<h2 class="pkg-version" data-toc-text="0.6.5" id="cdrgam-065">cdrgam 0.6.5<a class="anchor" aria-label="anchor" href="#cdrgam-065"></a></h2>
+<ul><li><p>The gaulss Newton refinement at the end of a fit takes up to ten safeguarded Newton steps on the exact outer Hessian, recomputing it after each accepted step, and follows a direction of negative curvature when the Hessian is indefinite. Before, it took one step and only when the Hessian was positive definite, so a fit that stopped near a saddle point stayed there.</p></li>
+<li><p>Forked workers that form the likelihood derivatives of the exact gaulss outer Hessian, and the workers of its blocked trace path, use one BLAS thread each. With the parent’s BLAS threads, the workers oversubscribed the cores: on a system with 1,402 coefficients and 52 smoothing parameters, the likelihood derivatives took 235 s on 8 cores and now take 20 s.</p></li>
+</ul></div>
     <div class="section level2">
 <h2 class="pkg-version" data-toc-text="0.6.4" id="cdrgam-064">cdrgam 0.6.4<a class="anchor" aria-label="anchor" href="#cdrgam-064"></a></h2>
 <ul><li><p>Sparse gaulss factorizations call CHOLMOD directly instead of through <code><a href="https://rdrr.io/pkg/Matrix/man/Cholesky-methods.html" class="external-link">Matrix::Cholesky</a></code> and <code>Matrix::update</code>. In Matrix 1.7-6 to 1.7-8, those functions do not free the partial factor when they stop on a matrix that is not positive definite. The gaulss damping ladder fails such attempts routinely, so a fit grew by one to five gigabytes per inner solve and ran out of memory at 160 to 270 GB. A failed attempt now frees its factor.</p></li>

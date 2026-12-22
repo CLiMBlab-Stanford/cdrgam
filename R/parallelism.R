@@ -84,14 +84,25 @@
 # parallel::mclapply over forked workers that also returns each worker's
 # private memory and records the largest under `label`. Elements that fail
 # are returned as mclapply returns them.
+#
+# Each worker runs a minor garbage collection after every element. A forked
+# worker inherits its parent's collection threshold, which R raises after a
+# process allocates heavily, so without it a worker can keep the garbage of
+# several elements. On a gaulss system with 2,522 coefficients, the second
+# exact outer Hessian of a fit raised each likelihood-derivative worker from
+# 3 GB to 12 GB, and the job from 32 GB to 104 GB, because the first
+# Hessian's trace matrices had raised the parent's threshold. A minor
+# collection visits only objects the worker allocated, so it does not copy
+# the parent's pages as a full collection would.
 .cdrgam_forked_lapply <- function(X, FUN, mc.cores, label=NULL,
         mc.preschedule=TRUE, mc.set.seed=FALSE) {
     output <- parallel::mclapply(
         X,
-        function(element) list(
-            value=FUN(element),
-            private_bytes=.cdrgam_private_bytes()
-        ),
+        function(element) {
+            value <- FUN(element)
+            gc(verbose=FALSE, full=FALSE)
+            list(value=value, private_bytes=.cdrgam_private_bytes())
+        },
         mc.cores=mc.cores,
         mc.preschedule=mc.preschedule,
         mc.set.seed=mc.set.seed

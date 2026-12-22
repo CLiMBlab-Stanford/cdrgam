@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.5</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.6</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -32,6 +32,10 @@
       <small>Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/NEWS.md" class="external-link"><code>NEWS.md</code></a></small>
     </div>
 
+    <div class="section level2">
+<h2 class="pkg-version" data-toc-text="0.6.6" id="cdrgam-066">cdrgam 0.6.6<a class="anchor" aria-label="anchor" href="#cdrgam-066"></a></h2>
+<ul><li>Forked workers run a minor garbage collection after each task. A forked worker inherits its parent’s collection threshold, which R raises after the parent allocates heavily, so the workers that form the likelihood derivatives of a second exact gaulss outer Hessian kept the garbage of several tasks each. On a system with 2,522 coefficients and 96 smoothing parameters, the job’s peak memory during those derivatives was 32 GB for the first Hessian of a fit and 104 GB for the second; it is now 28 GB and 36 GB. The Newton refinement computes up to ten such Hessians, so larger fits ran out of memory at 64 GB.</li>
+</ul></div>
     <div class="section level2">
 <h2 class="pkg-version" data-toc-text="0.6.5" id="cdrgam-065">cdrgam 0.6.5<a class="anchor" aria-label="anchor" href="#cdrgam-065"></a></h2>
 <ul><li><p>The gaulss Newton refinement at the end of a fit takes up to ten safeguarded Newton steps on the exact outer Hessian, recomputing it after each accepted step, and follows a direction of negative curvature when the Hessian is indefinite. Before, it took one step and only when the Hessian was positive definite, so a fit that stopped near a saddle point stayed there.</p></li>

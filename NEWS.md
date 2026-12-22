@@ -1,3 +1,15 @@
+# cdrgam 0.6.6
+
+- Forked workers run a minor garbage collection after each task. A forked
+  worker inherits its parent's collection threshold, which R raises after
+  the parent allocates heavily, so the workers that form the likelihood
+  derivatives of a second exact gaulss outer Hessian kept the garbage of
+  several tasks each. On a system with 2,522 coefficients and 96 smoothing
+  parameters, the job's peak memory during those derivatives was 32 GB for
+  the first Hessian of a fit and 104 GB for the second; it is now 28 GB and
+  36 GB. The Newton refinement computes up to ten such Hessians, so larger
+  fits ran out of memory at 64 GB.
+
 # cdrgam 0.6.5
 
 - The gaulss Newton refinement at the end of a fit takes up to ten

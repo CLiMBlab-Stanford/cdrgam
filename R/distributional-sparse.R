@@ -3818,9 +3818,9 @@
                 cbind(Matrix::t(blocks$cross), blocks$scale)
             ), uplo='U')
         }
-        output <- suppressWarnings(parallel::mclapply(
+        output <- suppressWarnings(.cdrgam_forked_lapply(
             seq_len(count), evaluate, mc.cores=workers,
-            mc.preschedule=TRUE, mc.set.seed=FALSE
+            label='gaulss_hessian_directions'
         ))
         valid <- length(output) == count && all(vapply(
             output,

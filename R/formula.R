@@ -2245,7 +2245,20 @@ prepare_cdrgam <- function(
 #'   `inner_relative_tolerance`, `inner_maxit`, `inner_algorithm`,
 #'   `inner_schur_rank`, `cores`,
 #'   `gradient`, `gradient_probes`,
-#'   `gradient_workers`, `score_batch_size`, and `qncv_batch_size`. Its outer
+#'   `gradient_workers`, `score_batch_size`, `qncv_batch_size`, and
+#'   `laplace_hessian`. `laplace_hessian` selects the coefficient Hessian in
+#'   the Laplace term log|H| of the gaulss REML criterion. `"expected"` (the
+#'   default) uses the expected information, which is positive definite
+#'   wherever the location and scale are defined; `"observed"` uses the
+#'   observed information, as mgcv does. With the observed information,
+#'   smoothing parameters whose terms are held up only by their penalty can
+#'   leave the Hessian nearly singular, and the outer optimizer then stalls
+#'   with a large score. In both forms the coefficients solve the same
+#'   penalized likelihood, and their derivatives with respect to the
+#'   smoothing parameters use the observed Hessian. Effective degrees of
+#'   freedom always use the observed Hessian. Checkpoints written with one
+#'   form do not resume under the other. QNCV has no Laplace term and rejects
+#'   `"expected"`. Its outer
 #'   optimizer applies the convergence test of mgcv's outer Newton method:
 #'   the largest projected score is at most 5 *
 #'   `optimizer_relative_tolerance` * |criterion| and the last accepted step

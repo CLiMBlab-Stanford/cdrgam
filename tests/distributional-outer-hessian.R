@@ -79,6 +79,83 @@ for (point in list(log_sp, log_sp + c(-3, 2, -1, 1), log_sp + c(2, -3, 1, -1))) 
     )
 }
 
+# With expected information in the Laplace approximation, the criterion is
+# 2 objective + log|H_F| - log|S|_+. Its exact score matches central
+# differences of that criterion, and the exact outer Hessian matches central
+# differences of the score, although the mode's sensitivities still use the
+# observed Hessian.
+b <- cdrgam:::.cdrgam_gaulss_b(family)
+expected_at <- function(log_sp) cdrgam:::.cdrgam_gaulss_laplace_expected(
+    assemblies, solve_at(log_sp), b
+)
+penalty_logdet <- function(sp) {
+    counts <- vapply(assemblies, function(assembly) {
+        length(assembly$penalty_components)
+    }, integer(1))
+    offset <- 0L
+    value <- 0
+    for (parameter in names(assemblies)) {
+        indices <- offset + seq_len(counts[[parameter]])
+        value <- value + cdrgam:::.sparse_penalty_logdet(
+            assemblies[[parameter]]$blocks, sp[indices]
+        )$value
+        offset <- offset + counts[[parameter]]
+    }
+    value
+}
+expected_criterion <- function(log_sp) {
+    solution <- expected_at(log_sp)
+    2 * solution$objective + cdrgam:::.cdr_factor_logdet(
+        cdrgam:::.cdrgam_gaulss_laplace_factor(solution)
+    ) - penalty_logdet(exp(log_sp))
+}
+expected_score <- function(log_sp) cdrgam:::.cdrgam_gaulss_sparse_score(
+    assemblies, expected_at(log_sp), exp(log_sp), family
+)
+central <- function(f, point) sapply(seq_along(point), function(i) {
+    plus <- minus <- point
+    plus[[i]] <- plus[[i]] + step
+    minus[[i]] <- minus[[i]] - step
+    (f(plus) - f(minus)) / (2 * step)
+})
+for (point in list(log_sp, log_sp + c(-3, 2, -1, 1))) {
+    solution <- expected_at(point)
+    stopifnot(
+        identical(cdrgam:::.cdrgam_gaulss_laplace_form(solution), 'expected'),
+        max(abs(expected_score(point) -
+            central(expected_criterion, point))) < 1e-6
+    )
+    hessian <- cdrgam:::.cdrgam_gaulss_outer_hessian(
+        assemblies, solution, exp(point), family
+    )
+    finite <- central(expected_score, point)
+    finite <- (finite + t(finite)) / 2
+    error <- max(abs(hessian - finite)) / max(1, max(abs(finite)))
+    cat(sprintf('expected-information outer Hessian relative error: %.3g\n',
+        error))
+    stopifnot(error < 1e-5)
+}
+# The expected Laplace Hessian has no location-by-scale block, and the
+# matrix-free observed products match the explicit direction matrices.
+solution <- expected_at(log_sp)
+location_dimension <- assemblies$location$dimension
+stopifnot(max(abs(solution$laplace_likelihood_hessian[
+    seq_len(location_dimension), -seq_len(location_dimension)
+])) == 0)
+plain <- solve_at(log_sp)
+directions <- matrix(stats::rnorm(length(plain$coefficients) * 3), ncol=3)
+vector <- stats::rnorm(length(plain$coefficients))
+explicit <- sapply(
+    cdrgam:::.cdrgam_gaulss_sparse_hessian_directions(
+        assemblies, plain, directions, b
+    ),
+    function(matrix) as.numeric(matrix %*% vector)
+)
+products <- cdrgam:::.cdrgam_gaulss_observed_direction_products(
+    assemblies, plain, directions, vector, b
+)
+stopifnot(max(abs(explicit - products)) <= 1e-10 * max(1, max(abs(explicit))))
+
 # At mgcv's REML optimum for the same gaulss model, the reference Hessian is
 # twice mgcv's outer Hessian, whose criterion is half of -2 LAML. The response
 # depends on both signals so that the smoothing parameters are interior and

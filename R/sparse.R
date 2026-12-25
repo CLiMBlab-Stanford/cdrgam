@@ -1913,8 +1913,13 @@
         likelihood_derivatives,
         quadratic_scale=1,
         trace_workers=1L,
-        likelihood_traces=NULL
+        likelihood_traces=NULL,
+        trace_factor=factor
 ) {
+    # `factor` gives the coefficient derivatives -A^-1 D_k beta and
+    # `trace_factor` the traces of the log-determinant. They differ when a
+    # Laplace approximation uses a Hessian other than the one that defines
+    # the inner optimality condition, such as gaulss expected information.
     if (!length(penalty_derivatives) ||
             length(penalty_derivatives) != length(penalty_scores)) {
         stop('Exact-score batches require matching penalty derivatives and scores')
@@ -1947,7 +1952,7 @@
         }
         started <- proc.time()[['elapsed']]
         determinant_scores <- as.numeric(traced) + .sparse_logdet_scores(
-            factor,
+            trace_factor,
             penalty_derivatives,
             rep.int(1, length(penalty_derivatives)),
             chunk_size=trace_chunk_size,
@@ -1973,7 +1978,7 @@
         }, likelihood, penalty_derivatives)
         started <- proc.time()[['elapsed']]
         determinant_scores <- .sparse_logdet_scores(
-            factor,
+            trace_factor,
             system_derivatives,
             rep.int(1, length(system_derivatives)),
             supports=rep(list(seq_len(dimension)), length(system_derivatives)),

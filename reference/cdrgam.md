@@ -176,19 +176,32 @@ cdrgam(
   `optimizer_trust_radius`, `inner_tolerance`,
   `inner_relative_tolerance`, `inner_maxit`, `inner_algorithm`,
   `inner_schur_rank`, `cores`, `gradient`, `gradient_probes`,
-  `gradient_workers`, `score_batch_size`, and `qncv_batch_size`. Its
-  outer optimizer applies the convergence test of mgcv's outer Newton
-  method: the largest projected score is at most 5 \*
-  `optimizer_relative_tolerance` \* \|criterion\| and the last accepted
-  step changed the criterion by at most `optimizer_relative_tolerance`
-  \* \|criterion\|. `optimizer_relative_tolerance` defaults to mgcv's
-  `conv.tol`, `1e-6`. Supplying `optimizer_gradient_tolerance` replaces
-  this test with an absolute bound on the largest projected score. Its
-  `gradient` may be `"auto"` (the default), `"exact"`, or `"hybrid"`.
-  Automatic selection uses exact scores for small joint systems and a
-  deterministic matrix-free stochastic warm-up followed by exact-score
-  refinement for large systems. QNCV resolves `"auto"` to `"exact"` and
-  rejects `"hybrid"` because its analytic score is evaluated in streamed
+  `gradient_workers`, `score_batch_size`, `qncv_batch_size`, and
+  `laplace_hessian`. `laplace_hessian` selects the coefficient Hessian
+  in the Laplace term log\|H\| of the gaulss REML criterion.
+  `"expected"` (the default) uses the expected information, which is
+  positive definite wherever the location and scale are defined;
+  `"observed"` uses the observed information, as mgcv does. With the
+  observed information, smoothing parameters whose terms are held up
+  only by their penalty can leave the Hessian nearly singular, and the
+  outer optimizer then stalls with a large score. In both forms the
+  coefficients solve the same penalized likelihood, and their
+  derivatives with respect to the smoothing parameters use the observed
+  Hessian. Effective degrees of freedom always use the observed Hessian.
+  Checkpoints written with one form do not resume under the other. QNCV
+  has no Laplace term and rejects `"expected"`. Its outer optimizer
+  applies the convergence test of mgcv's outer Newton method: the
+  largest projected score is at most 5 \* `optimizer_relative_tolerance`
+  \* \|criterion\| and the last accepted step changed the criterion by
+  at most `optimizer_relative_tolerance` \* \|criterion\|.
+  `optimizer_relative_tolerance` defaults to mgcv's `conv.tol`, `1e-6`.
+  Supplying `optimizer_gradient_tolerance` replaces this test with an
+  absolute bound on the largest projected score. Its `gradient` may be
+  `"auto"` (the default), `"exact"`, or `"hybrid"`. Automatic selection
+  uses exact scores for small joint systems and a deterministic
+  matrix-free stochastic warm-up followed by exact-score refinement for
+  large systems. QNCV resolves `"auto"` to `"exact"` and rejects
+  `"hybrid"` because its analytic score is evaluated in streamed
   response batches. `inner_relative_tolerance` defaults to `1e-8` and
   accepts a conditional solve when both the actual and locally predicted
   objective reductions, divided by one plus the objective magnitude,

@@ -17,7 +17,7 @@ compiled design will be reused across fits."></head><body>
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.6</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.7</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -216,7 +216,20 @@ sparse solver accepts <code>crossprod_chunk_size</code>, <code>supernodal</code>
 <code>inner_relative_tolerance</code>, <code>inner_maxit</code>, <code>inner_algorithm</code>,
 <code>inner_schur_rank</code>, <code>cores</code>,
 <code>gradient</code>, <code>gradient_probes</code>,
-<code>gradient_workers</code>, <code>score_batch_size</code>, and <code>qncv_batch_size</code>. Its outer
+<code>gradient_workers</code>, <code>score_batch_size</code>, <code>qncv_batch_size</code>, and
+<code>laplace_hessian</code>. <code>laplace_hessian</code> selects the coefficient Hessian in
+the Laplace term log|H| of the gaulss REML criterion. <code>"expected"</code> (the
+default) uses the expected information, which is positive definite
+wherever the location and scale are defined; <code>"observed"</code> uses the
+observed information, as mgcv does. With the observed information,
+smoothing parameters whose terms are held up only by their penalty can
+leave the Hessian nearly singular, and the outer optimizer then stalls
+with a large score. In both forms the coefficients solve the same
+penalized likelihood, and their derivatives with respect to the
+smoothing parameters use the observed Hessian. Effective degrees of
+freedom always use the observed Hessian. Checkpoints written with one
+form do not resume under the other. QNCV has no Laplace term and rejects
+<code>"expected"</code>. Its outer
 optimizer applies the convergence test of mgcv's outer Newton method:
 the largest projected score is at most 5 *
 <code>optimizer_relative_tolerance</code> * |criterion| and the last accepted step

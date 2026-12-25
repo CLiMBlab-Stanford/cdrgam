@@ -97,6 +97,13 @@
         optimizer_signature$inner_adaptive_maxit <-
             control$inner_adaptive_maxit
     }
+    # The expected-information criterion differs from the observed one, so
+    # its checkpoints are not interchangeable. Only "expected" is recorded,
+    # so that checkpoints written before 0.6.7, which used the observed
+    # form, keep their signatures and still resume under "observed".
+    if (identical(control$laplace_hessian, 'expected')) {
+        optimizer_signature$laplace_hessian <- 'expected'
+    }
     if (identical(control$inner_algorithm, 'schur')) {
         optimizer_signature$inner_algorithm <- 'schur'
         optimizer_signature$inner_schur_rank <- control$inner_schur_rank
@@ -3665,25 +3672,14 @@
         weight_rows <- weights[rows]
         d_location <- direction$location[rows]
         d_scale <- direction$scale[rows]
-        location_scale_weight <-
-            -2 * weight_rows * q_rows / sigma_rows^3
-        cross_location_weight <-
-            -2 * weight_rows * q_rows / sigma_rows^3
-        cross_scale_weight <- 2 * weight_rows * (
-            q_rows * residual_rows / sigma_rows^3 -
-                3 * q_rows^2 * residual_rows / sigma_rows^4
+        hessian_weights <- .cdrgam_gaulss_hessian_weights(
+            residual_rows, q_rows, sigma_rows, weight_rows, .cdrgam_gaulss_laplace_form(solution)
         )
-        scale_residual_weight <- weight_rows * (
-            -2 * q_rows * residual_rows / sigma_rows^3 +
-                6 * q_rows^2 * residual_rows / sigma_rows^4
-        )
-        scale_q_weight <- weight_rows * (
-            1 / sigma_rows - 3 * q_rows / sigma_rows^2 -
-                residual_rows^2 / sigma_rows^3 +
-                    2 * q_rows^2 / sigma_rows^3 +
-                    9 * q_rows * residual_rows^2 / sigma_rows^4 -
-                    12 * q_rows^2 * residual_rows^2 / sigma_rows^5
-        )
+        location_scale_weight <- hessian_weights$location_scale
+        cross_location_weight <- hessian_weights$cross_location
+        cross_scale_weight <- hessian_weights$cross_scale
+        scale_residual_weight <- hessian_weights$scale_residual
+        scale_q_weight <- hessian_weights$scale_q
         d_location_weight <- location_scale_weight * d_scale
         d_cross_weight <- cross_location_weight * d_location +
             cross_scale_weight * d_scale
@@ -3774,20 +3770,14 @@
                 cached_design$scale %*% coefficient_directions$scale
             )
         )
-        location_scale_weight <- -2 * weights * q / sigma^3
-        cross_location_weight <- location_scale_weight
-        cross_scale_weight <- 2 * weights * (
-            q * residual / sigma^3 - 3 * q^2 * residual / sigma^4
+        hessian_weights <- .cdrgam_gaulss_hessian_weights(
+            residual, q, sigma, weights, .cdrgam_gaulss_laplace_form(solution)
         )
-        scale_residual_weight <- weights * (
-            -2 * q * residual / sigma^3 +
-                6 * q^2 * residual / sigma^4
-        )
-        scale_q_weight <- weights * (
-            1 / sigma - 3 * q / sigma^2 - residual^2 / sigma^3 +
-                2 * q^2 / sigma^3 + 9 * q * residual^2 / sigma^4 -
-                12 * q^2 * residual^2 / sigma^5
-        )
+        location_scale_weight <- hessian_weights$location_scale
+        cross_location_weight <- hessian_weights$cross_location
+        cross_scale_weight <- hessian_weights$cross_scale
+        scale_residual_weight <- hessian_weights$scale_residual
+        scale_q_weight <- hessian_weights$scale_q
         # Split each design once; forked workers share the splits.
         splits <- lapply(names(cached_design), function(parameter) {
             split <- assemblies[[parameter]]$cached_split
@@ -3855,25 +3845,14 @@
         sigma_rows <- sigma[rows]
         residual_rows <- residual[rows]
         weight_rows <- weights[rows]
-        location_scale_weight <-
-            -2 * weight_rows * q_rows / sigma_rows^3
-        cross_location_weight <-
-            -2 * weight_rows * q_rows / sigma_rows^3
-        cross_scale_weight <- 2 * weight_rows * (
-            q_rows * residual_rows / sigma_rows^3 -
-                3 * q_rows^2 * residual_rows / sigma_rows^4
+        hessian_weights <- .cdrgam_gaulss_hessian_weights(
+            residual_rows, q_rows, sigma_rows, weight_rows, .cdrgam_gaulss_laplace_form(solution)
         )
-        scale_residual_weight <- weight_rows * (
-            -2 * q_rows * residual_rows / sigma_rows^3 +
-                6 * q_rows^2 * residual_rows / sigma_rows^4
-        )
-        scale_q_weight <- weight_rows * (
-            1 / sigma_rows - 3 * q_rows / sigma_rows^2 -
-                residual_rows^2 / sigma_rows^3 +
-                    2 * q_rows^2 / sigma_rows^3 +
-                    9 * q_rows * residual_rows^2 / sigma_rows^4 -
-                    12 * q_rows^2 * residual_rows^2 / sigma_rows^5
-        )
+        location_scale_weight <- hessian_weights$location_scale
+        cross_location_weight <- hessian_weights$cross_location
+        cross_scale_weight <- hessian_weights$cross_scale
+        scale_residual_weight <- hessian_weights$scale_residual
+        scale_q_weight <- hessian_weights$scale_q
         split_location <- .sparse_column_split(X_location)
         split_scale <- .sparse_column_split(X_scale)
         for (index in seq_len(count)) {
@@ -3972,7 +3951,8 @@
             value <- as.numeric(Matrix::crossprod(
                 beta, penalty_derivative %*% beta
             )) + .sparse_logdet_score(
-                solution$factor, hessian_derivative, chunk_size=256L
+                .cdrgam_gaulss_laplace_factor(solution), hessian_derivative,
+                chunk_size=256L
             ) - penalty_scores[[task$parameter]][[task$local_index]]
             list(value=value, error=NULL)
         }, error=function(error) {
@@ -4032,13 +4012,14 @@
             )
         },
         trace_workers=trace_workers,
+        trace_factor=.cdrgam_gaulss_laplace_factor(solution),
         likelihood_traces=if (isTRUE(getOption(
                 'cdrgam.gaulss_trace_kernel', TRUE))) {
             function(coefficient_derivatives) {
                 .cdrgam_gaulss_likelihood_traces(
                     assemblies,
                     solution,
-                    solution$factor,
+                    .cdrgam_gaulss_laplace_factor(solution),
                     coefficient_derivatives,
                     .cdrgam_gaulss_b(family)
                 )
@@ -4081,7 +4062,7 @@
     # penalties that share a support and spreads inverse columns over
     # `workers`.
     traces <- .sparse_logdet_scores(
-        solution$factor,
+        .cdrgam_gaulss_laplace_factor(solution),
         derivatives,
         rep.int(1, length(derivatives)),
         chunk_size=.cdrgam_sparse_trace_chunk_size(
@@ -4355,7 +4336,9 @@
     coefficient_seconds <- proc.time()[['elapsed']] - started
 
     started <- proc.time()[['elapsed']]
-    inverse_probes <- as.matrix(.cdr_factor_solve(solution$factor, probes))
+    inverse_probes <- as.matrix(.cdr_factor_solve(
+        .cdrgam_gaulss_laplace_factor(solution), probes
+    ))
     probe_solve_seconds <- proc.time()[['elapsed']] - started
     started <- proc.time()[['elapsed']]
     penalty_traces <- vapply(penalties, function(penalty) {
@@ -4416,24 +4399,14 @@
         sigma_rows <- sigma[rows]
         residual_rows <- residual[rows]
         weight_rows <- weights[rows]
-        location_scale_weight <-
-            -2 * weight_rows * q_rows / sigma_rows^3
-        cross_location_weight <- location_scale_weight
-        cross_scale_weight <- 2 * weight_rows * (
-            q_rows * residual_rows / sigma_rows^3 -
-                3 * q_rows^2 * residual_rows / sigma_rows^4
+        hessian_weights <- .cdrgam_gaulss_hessian_weights(
+            residual_rows, q_rows, sigma_rows, weight_rows, .cdrgam_gaulss_laplace_form(solution)
         )
-        scale_residual_weight <- weight_rows * (
-            -2 * q_rows * residual_rows / sigma_rows^3 +
-                6 * q_rows^2 * residual_rows / sigma_rows^4
-        )
-        scale_q_weight <- weight_rows * (
-            1 / sigma_rows - 3 * q_rows / sigma_rows^2 -
-                residual_rows^2 / sigma_rows^3 +
-                2 * q_rows^2 / sigma_rows^3 +
-                9 * q_rows * residual_rows^2 / sigma_rows^4 -
-                12 * q_rows^2 * residual_rows^2 / sigma_rows^5
-        )
+        location_scale_weight <- hessian_weights$location_scale
+        cross_location_weight <- hessian_weights$cross_location
+        cross_scale_weight <- hessian_weights$cross_scale
+        scale_residual_weight <- hessian_weights$scale_residual
+        scale_q_weight <- hessian_weights$scale_q
         for (index in seq_along(tasks)) {
             d_location <- direction_location[, index]
             d_scale <- direction_scale[, index]
@@ -4886,6 +4859,11 @@
                 solution$iterations <- total_iterations
                 solution$continuations <- continuations
                 solution$maximum_damping <- maximum_damping
+                if (identical(control$laplace_hessian, 'expected')) {
+                    solution <- .cdrgam_gaulss_laplace_expected(
+                        assemblies, solution, b, workers=control$cores
+                    )
+                }
                 list(solution=solution, error=NULL)
             }, error=function(error) {
                 list(solution=NULL, error=conditionMessage(error))
@@ -5075,7 +5053,8 @@
                 offset <- offset + count
             }
             criterion <- 2 * solution$objective +
-                .cdr_factor_logdet(solution$factor) - penalty_determinant
+                .cdr_factor_logdet(.cdrgam_gaulss_laplace_factor(solution)) -
+                    penalty_determinant
         }
         if (!is.finite(criterion)) {
             return(invalid_evaluation(
@@ -5702,7 +5681,7 @@
         'cores', 'gradient',
         'gradient_probes', 'gradient_workers', 'score_batch_size',
         'qncv_batch_size', 'warmup', 'efs_maxit',
-        'exact_inner_relative_tolerance', 'outer_hessian'
+        'exact_inner_relative_tolerance', 'outer_hessian', 'laplace_hessian'
     )
     unknown <- setdiff(names(sparse_control), allowed)
     if (length(unknown)) {
@@ -5868,6 +5847,18 @@
     control$cores <- cores
     control$inner_blas_threads <- cores
     control$gradient_method <- gradient_method
+    # Expected information is the REML default because it keeps the Laplace
+    # term well conditioned where the observed information is nearly
+    # singular; "observed" reproduces mgcv. QNCV has no Laplace term.
+    control$laplace_hessian <- if (is.null(sparse_control$laplace_hessian)) {
+        if (qncv) 'observed' else 'expected'
+    } else match.arg(
+        sparse_control$laplace_hessian, c('observed', 'expected')
+    )
+    if (qncv && identical(control$laplace_hessian, 'expected')) {
+        stop('laplace_hessian="expected" applies to the REML criterion, not QNCV',
+            call.=FALSE)
+    }
     control$outer_hessian <- if (is.null(sparse_control$outer_hessian)) {
         'auto'
     } else match.arg(sparse_control$outer_hessian, c('auto', 'always', 'never'))
@@ -6569,26 +6560,18 @@ summary.cdrgam_distributional_sparse <- function(
         sigma_rows <- sigma[rows]
         residual_rows <- residual[rows]
         weight_rows <- weights[rows]
-        location_scale_weight <- -2 * weight_rows * q_rows / sigma_rows^3
-        cross_scale_weight <- 2 * weight_rows * (
-            q_rows * residual_rows / sigma_rows^3 -
-                3 * q_rows^2 * residual_rows / sigma_rows^4
+        hessian_weights <- .cdrgam_gaulss_hessian_weights(
+            residual_rows, q_rows, sigma_rows, weight_rows, .cdrgam_gaulss_laplace_form(solution)
         )
-        scale_residual_weight <- weight_rows * (
-            -2 * q_rows * residual_rows / sigma_rows^3 +
-                6 * q_rows^2 * residual_rows / sigma_rows^4
-        )
-        scale_q_weight <- weight_rows * (
-            1 / sigma_rows - 3 * q_rows / sigma_rows^2 -
-                residual_rows^2 / sigma_rows^3 +
-                2 * q_rows^2 / sigma_rows^3 +
-                9 * q_rows * residual_rows^2 / sigma_rows^4 -
-                12 * q_rows^2 * residual_rows^2 / sigma_rows^5
-        )
+        location_scale_weight <- hessian_weights$location_scale
+        cross_location_weight <- hessian_weights$cross_location
+        cross_scale_weight <- hessian_weights$cross_scale
+        scale_residual_weight <- hessian_weights$scale_residual
+        scale_q_weight <- hessian_weights$scale_q
         # Per-row weights of the three blocks for every direction; a vector
         # times a matrix recycles down each column.
         location_weight <- location_scale_weight * d_scale
-        cross_weight <- location_scale_weight * d_location +
+        cross_weight <- cross_location_weight * d_location +
             cross_scale_weight * d_scale
         scale_weight <- -scale_residual_weight * d_location +
             scale_q_weight * q_rows * d_scale
@@ -6609,6 +6592,145 @@ summary.cdrgam_distributional_sparse <- function(
     if (identical(algorithm, 'joint')) {
         'Fisher scoring with Newton steps'
     } else 'Fisher scoring'
+}
+
+# The gaulss Laplace approximation of the REML criterion uses the penalized
+# Hessian H = L + S of the negative log-likelihood at the inner mode. With
+# `laplace_hessian = "observed"`, L is the observed information, as in mgcv.
+# With "expected", L is the expected (Fisher) information
+#   L_F = X_l' diag(w / sigma^2) X_l + X_s' diag(2 w q^2 / sigma^2) X_s,
+# whose location-by-scale block is zero. L_F is positive semidefinite for
+# every coefficient vector, so H_F is positive definite whenever the
+# penalty covers the directions the data do not determine. The observed
+# information is not: in such directions its residual-dependent terms can
+# be negative, and the observed Laplace Hessian becomes indefinite.
+#
+# The inner mode is the same under both forms. Only log|H| in the criterion
+# and the traces in its derivatives use H_F. The mode's sensitivity to the
+# smoothing parameters, d beta / d rho_k = -H^-1 D_k beta, is an implicit
+# derivative of the inner optimality condition, so it keeps the observed H.
+.cdrgam_gaulss_laplace_form <- function(solution) {
+    if (identical(solution$laplace_hessian, 'expected')) 'expected' else 'observed'
+}
+
+# The factor whose log-determinant and inverse enter the Laplace
+# approximation: the expected-information factor when the solution has one,
+# and otherwise the factor of the observed penalized Hessian.
+.cdrgam_gaulss_laplace_factor <- function(solution) {
+    if (!is.null(solution$laplace_factor)) solution$laplace_factor else {
+        solution$factor
+    }
+}
+
+# Adds the expected-information Laplace Hessian to an inner solution:
+# `laplace_hessian`, `laplace_likelihood_hessian` (L_F), and
+# `laplace_factor` (the factor of L_F + S). The observed `hessian` and
+# `factor` are kept for the mode's sensitivities and for reporting.
+.cdrgam_gaulss_laplace_expected <- function(
+        assemblies, solution, b, workers=1L
+) {
+    q <- exp(solution$linear_predictors[, 'scale'])
+    sigma <- b + q
+    weights <- solution$prior_weights
+    if (is.null(weights)) weights <- rep(1, length(q))
+    moments <- .cdrgam_gaulss_sparse_moments(
+        assemblies, solution$parameter_coefficients, sigma, q,
+        solution$residuals, weights, include_observed=FALSE,
+        workers=workers, blas_threads=1L
+    )
+    likelihood <- Matrix::bdiag(
+        moments$information$location, moments$information$scale
+    )
+    hessian <- Matrix::forceSymmetric(likelihood + solution$penalty, uplo='U')
+    factorization <- .cdrgam_gaulss_step_factor(
+        hessian,
+        assemblies$location$supernodal || assemblies$scale$supernodal
+    )
+    solution$laplace_hessian <- 'expected'
+    solution$laplace_likelihood_hessian <- likelihood
+    solution$laplace_factor <- factorization$factor
+    solution$laplace_damping <- factorization$damping
+    solution
+}
+
+# Per-row derivatives, with respect to the linear predictors, of the weights
+# of the likelihood Hessian used by the Laplace approximation. With h_ab the
+# weight of block (a, b) and subscripts l and s for location and scale:
+#   location_scale = dh_ll/ds, cross_location = dh_ls/dl,
+#   cross_scale = dh_ls/ds, scale_residual = -dh_ss/dl,
+#   scale_q = (dh_ss/ds) / q;
+# dh_ll/dl is zero in both forms. A coefficient change with predictor
+# changes (d_l, d_s) changes the block weights by
+#   ll: location_scale * d_s,
+#   ls: cross_location * d_l + cross_scale * d_s,
+#   ss: -scale_residual * d_l + scale_q * q * d_s.
+# For the expected information h_ll = w / sigma^2, h_ls = 0, and
+# h_ss = 2 w q^2 / sigma^2, which depend only on the scale predictor.
+.cdrgam_gaulss_hessian_weights <- function(
+        residual, q, sigma, weights, form='observed'
+) {
+    location_scale <- -2 * weights * q / sigma^3
+    if (identical(form, 'expected')) {
+        zero <- numeric(length(q))
+        return(list(
+            location_scale=location_scale,
+            cross_location=zero,
+            cross_scale=zero,
+            scale_residual=zero,
+            scale_q=4 * weights * (sigma - q) * q / sigma^3
+        ))
+    }
+    list(
+        location_scale=location_scale,
+        cross_location=location_scale,
+        cross_scale=2 * weights * (
+            q * residual / sigma^3 - 3 * q^2 * residual / sigma^4
+        ),
+        scale_residual=weights * (
+            -2 * q * residual / sigma^3 + 6 * q^2 * residual / sigma^4
+        ),
+        scale_q=weights * (
+            1 / sigma - 3 * q / sigma^2 - residual^2 / sigma^3 +
+                2 * q^2 / sigma^3 + 9 * q * residual^2 / sigma^4 -
+                12 * q^2 * residual^2 / sigma^5
+        )
+    )
+}
+
+# Partial derivatives of the Laplace likelihood Hessian weight h_ab with
+# respect to the predictors in `with`, for the block (a, b) named by
+# `block`; labels are "location" and "scale". The observed weights are
+# partial derivatives of the negative log-likelihood (see
+# `.cdrgam_gaulss_row_derivative()`). The expected weights depend only on
+# the scale predictor, through sigma = b + q:
+#   d^n/ds^n (w / sigma^2) = w * sum_k S(n, k) (sigma^-2)^(k) q^k,
+#   d/ds (2 w q^2 / sigma^2) = 4 w b q^2 / sigma^3,
+#   d^2/ds^2 (2 w q^2 / sigma^2) = 8 w b q^2 / sigma^3 - 12 w b q^3 / sigma^4.
+.cdrgam_gaulss_laplace_row_derivative <- function(
+        block, with, residual, q, b, weights, form='observed'
+) {
+    labels <- c(block, with)
+    if (!identical(form, 'expected')) {
+        return(.cdrgam_gaulss_row_derivative(
+            sum(labels == 'location'), sum(labels == 'scale'),
+            residual, q, b, weights
+        ))
+    }
+    zero <- numeric(length(q))
+    if (any(with == 'location')) return(zero)
+    n <- length(with)
+    if (all(block == 'location')) {
+        return(.cdrgam_gaulss_row_derivative(2L, n, residual, q, b, weights))
+    }
+    if (!all(block == 'scale')) return(zero)
+    sigma <- b + q
+    switch(as.character(n),
+        '0'=2 * weights * q^2 / sigma^2,
+        '1'=4 * weights * b * q^2 / sigma^3,
+        '2'=8 * weights * b * q^2 / sigma^3 - 12 * weights * b * q^3 / sigma^4,
+        stop('Expected-information weight derivatives are implemented to ',
+            'second order')
+    )
 }
 
 # Partial derivatives of the gaulss negative log-likelihood per observation,
@@ -6763,6 +6885,56 @@ summary.cdrgam_distributional_sparse <- function(
     output
 }
 
+# Returns the p x K matrix whose column j is L(v_j) u, the change of the
+# observed gaulss likelihood Hessian along the coefficient change v_j (column
+# j of `coefficient_directions`) applied to the vector u, without forming
+# L(v_j). One pass over the data serves all K directions.
+.cdrgam_gaulss_observed_direction_products <- function(
+        assemblies, solution, coefficient_directions, vector, b
+) {
+    coefficient_directions <- as.matrix(coefficient_directions)
+    dimensions <- vapply(assemblies, `[[`, integer(1), 'dimension')
+    ranges <- split(seq_len(sum(dimensions)), rep(names(dimensions), dimensions))
+    q <- exp(solution$linear_predictors[, 'scale'])
+    sigma <- b + q
+    residual <- solution$residuals
+    weights <- solution$prior_weights
+    if (is.null(weights)) weights <- rep(1, length(q))
+    output <- matrix(0, sum(dimensions), ncol(coefficient_directions))
+    chunk_size <- min(
+        assemblies$location$crossprod_chunk_size,
+        assemblies$scale$crossprod_chunk_size
+    )
+    for (start in seq.int(1L, length(residual), by=chunk_size)) {
+        rows <- start:min(length(residual), start + chunk_size - 1L)
+        X_location <- .cdrgam_sparse_design_chunk(assemblies$location, rows)
+        X_scale <- .cdrgam_sparse_design_chunk(assemblies$scale, rows)
+        d_location <- as.matrix(X_location %*%
+            coefficient_directions[ranges$location, , drop=FALSE])
+        d_scale <- as.matrix(X_scale %*%
+            coefficient_directions[ranges$scale, , drop=FALSE])
+        u_location <- as.numeric(X_location %*% vector[ranges$location])
+        u_scale <- as.numeric(X_scale %*% vector[ranges$scale])
+        w <- .cdrgam_gaulss_hessian_weights(
+            residual[rows], q[rows], sigma[rows], weights[rows], 'observed'
+        )
+        location_weight <- w$location_scale * d_scale
+        cross_weight <- w$cross_location * d_location +
+            w$cross_scale * d_scale
+        scale_weight <- -w$scale_residual * d_location +
+            w$scale_q * q[rows] * d_scale
+        output[ranges$location, ] <- output[ranges$location, ] +
+            as.matrix(Matrix::crossprod(
+                X_location, location_weight * u_location + cross_weight * u_scale
+            ))
+        output[ranges$scale, ] <- output[ranges$scale, ] +
+            as.matrix(Matrix::crossprod(
+                X_scale, cross_weight * u_location + scale_weight * u_scale
+            ))
+    }
+    output
+}
+
 # The exact Hessian of the -2 LAML criterion of a gaulss solution, as
 # `.cdrgam_gaulss_outer_hessian_reference()` defines it, without dense
 # designs. It forms the dense inverse Z = H^-1, which needs 8 p^2 bytes.
@@ -6811,6 +6983,16 @@ summary.cdrgam_distributional_sparse <- function(
     }
     inverse <- as.matrix(Matrix::solve(solution$factor, Matrix::Diagonal(p)))
     inverse <- (inverse + t(inverse)) / 2
+    # With expected information, the traces use Z_F = H_F^-1 and the mode's
+    # sensitivities keep Z = H^-1 of the observed Hessian (see
+    # `.cdrgam_gaulss_laplace_expected()`); otherwise both are Z.
+    form <- .cdrgam_gaulss_laplace_form(solution)
+    laplace_inverse <- if (identical(form, 'expected')) {
+        value <- as.matrix(Matrix::solve(
+            .cdrgam_gaulss_laplace_factor(solution), Matrix::Diagonal(p)
+        ))
+        (value + t(value)) / 2
+    } else inverse
     penalty_beta <- sapply(penalties, function(D) as.numeric(D %*% beta))
     betas <- -inverse %*% penalty_beta
     lap('inverse')
@@ -6819,9 +7001,9 @@ summary.cdrgam_distributional_sparse <- function(
     weights <- solution$prior_weights
     derivative <- function(rows, ...) {
         labels <- c(...)
-        .cdrgam_gaulss_row_derivative(
-            sum(labels == 'location'), sum(labels == 'scale'),
-            residual[rows], q[rows], b, weights[rows]
+        .cdrgam_gaulss_laplace_row_derivative(
+            labels[1:2], labels[-(1:2)],
+            residual[rows], q[rows], b, weights[rows], form
         )
     }
     pairs <- list(c('location', 'location'), c('location', 'scale'),
@@ -6844,7 +7026,7 @@ summary.cdrgam_distributional_sparse <- function(
         for (index in seq_along(pairs)) {
             pair <- pairs[[index]]
             left <- as.matrix(X[[pair[[1L]]]] %*%
-                inverse[ranges[[pair[[1L]]]], ranges[[pair[[2L]]]]])
+                laplace_inverse[ranges[[pair[[1L]]]], ranges[[pair[[2L]]]]])
             scaled <- multiplicity[[index]] *
                 rowSums(left * as.matrix(X[[pair[[2L]]]]))
             for (c in parameters) {
@@ -6895,7 +7077,14 @@ summary.cdrgam_distributional_sparse <- function(
     })
     rm(likelihood)
     lap('likelihood_directions')
-    first_adjoint <- sapply(first, function(dH) as.numeric(dH %*% adjoint))
+    # tr(Z_F L_F(beta_jk)) needs dH_j adjoint with the observed dH_j, which
+    # under expected information is D_j adjoint plus a matrix-free product.
+    first_adjoint <- if (identical(form, 'expected')) {
+        sapply(penalties, function(D) as.numeric(D %*% adjoint)) +
+            .cdrgam_gaulss_observed_direction_products(
+                assemblies, solution, betas, adjoint, b
+            )
+    } else sapply(first, function(dH) as.numeric(dH %*% adjoint))
     penalty_adjoint <- sapply(penalties, function(D) as.numeric(D %*% adjoint))
     # tr(Z dH_j Z dH_k). The dense path forms every G_j = Z dH_j with BLAS
     # and takes all traces as one product of the vectorized G_j and G_k';
@@ -6936,14 +7125,14 @@ summary.cdrgam_distributional_sparse <- function(
         free <- .cdr_cuda_free_bytes()
         if (!is.finite(free)) free <- 0
         .cdr_pair_traces_cuda(
-            inverse, first, budget_bytes=0.85 * free
+            laplace_inverse, first, budget_bytes=0.85 * free
         )$traces
     } else if (identical(trace_method, 'dense')) {
         .cdrgam_with_blas_threads(blas_threads, {
             products <- matrix(0, p * p, count)
             transposed <- matrix(0, p * p, count)
             for (k in seq_len(count)) {
-                product <- inverse %*% as.matrix(first[[k]])
+                product <- laplace_inverse %*% as.matrix(first[[k]])
                 products[, k] <- product
                 transposed[, k] <- t(product)
             }
@@ -6956,10 +7145,10 @@ summary.cdrgam_distributional_sparse <- function(
         blocks <- split(seq_len(p), ceiling(seq_len(p) / block_rows))
         block_gram <- function(block) {
             left <- lapply(first, function(dH) {
-                as.matrix(inverse[block, , drop=FALSE] %*% dH)
+                as.matrix(laplace_inverse[block, , drop=FALSE] %*% dH)
             })
             right <- lapply(first, function(dH) {
-                as.matrix(dH[block, , drop=FALSE] %*% inverse)
+                as.matrix(dH[block, , drop=FALSE] %*% laplace_inverse)
             })
             crossprod(
                 sapply(left, as.numeric), sapply(right, as.numeric)
@@ -7003,7 +7192,7 @@ summary.cdrgam_distributional_sparse <- function(
     penalty_traces <- vapply(penalties, function(D) {
         D <- methods::as(D, 'CsparseMatrix')
         columns <- rep.int(seq_len(ncol(D)), diff(D@p))
-        sum(D@x * inverse[cbind(D@i + 1L, columns)])
+        sum(D@x * laplace_inverse[cbind(D@i + 1L, columns)])
     }, numeric(1))
     penalty_quadratic <- colSums(penalty_beta * beta)
     cross_quadratic <- crossprod(betas, penalty_beta)

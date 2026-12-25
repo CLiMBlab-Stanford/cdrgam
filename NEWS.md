@@ -1,3 +1,18 @@
+# cdrgam 0.6.7
+
+- The gaulss REML criterion uses the expected information in its Laplace
+  term by default. `sparse_control$laplace_hessian = "observed"` restores
+  the observed information, as in mgcv and earlier releases. On Dundee
+  reading-time models where penalty-supported terms made the observed
+  Hessian nearly singular (condition number about 2e10), six fits that
+  ended with outer scores of 2e3 to 1.4e6 converged with scores of 0.07 to
+  2.8 under the expected form, and validation log-likelihood rose in each.
+  Mean predictions and training deviance were essentially unchanged. The
+  coefficient estimates at given smoothing parameters, their sensitivities,
+  and effective degrees of freedom still use the observed Hessian.
+  Checkpoints from earlier releases resume only with
+  `laplace_hessian = "observed"`.
+
 # cdrgam 0.6.6
 
 - Forked workers run a minor garbage collection after each task. A forked

@@ -1,3 +1,33 @@
+# cdrgam 0.6.8
+
+- The improvement bound of each negative-curvature direction that lies
+  along one smoothing parameter is measured: the larger decrease of the
+  criterion when that parameter alone moves to either end of its log range.
+  The previous bound extrapolated a quadratic model across the whole range,
+  which overstated it because the criterion levels off there. It costs two
+  criterion evaluations per direction, applies to Gaussian, generalized, and
+  gaulss fits, and is disabled with
+  `sparse_control$direction_endpoints = FALSE`. Directions with a small
+  measured bound are reported as `flat_outer_directions` notes. On eight
+  Dundee gaulss fits that had warnings, every such direction measured as flat
+  (largest decrease 0.06), and four fits that had warned ended without one.
+  Gaulss curvature records now keep the outer gradient.
+- The exact gaulss outer Hessian uses less memory. The dense traces keep one
+  copy of each product instead of two, the likelihood-direction and
+  blocked-trace workers are sized from measured memory, and each
+  likelihood-direction worker handles one direction at a time. On a system
+  with 2,522 coefficients and 96 smoothing parameters, the peak fell from
+  32 GB to 23 GB with dense traces and from 33 GB to 30 GB with blocked
+  traces, and the Hessian took 347 s instead of 538 s and 608 s instead of
+  1,099 s, with identical values. With 5,042 coefficients and 192 smoothing
+  parameters, the old dense traces alone needed 78 GB, and the Hessian
+  peaked at 145 GB.
+- `outer_hessian = "auto"` now estimates the least memory the Hessian
+  needs, including the likelihood-direction matrices it holds, and computes
+  it when that fits in three quarters of the available memory. The old
+  estimate, 15 GB for the 145 GB Hessian above, omitted those matrices and
+  the dense traces, so large fits ran out of memory.
+
 # cdrgam 0.6.7
 
 - The gaulss REML criterion uses the expected information in its Laplace

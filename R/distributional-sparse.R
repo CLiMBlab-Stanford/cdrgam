@@ -3808,9 +3808,24 @@
                 cbind(Matrix::t(blocks$cross), blocks$scale)
             ), uplo='U')
         }
+        # Each task returns one sparse p x p matrix of up to 6 p^2 bytes
+        # (12 bytes per stored entry of the upper triangle), and its worker
+        # briefly holds the matrix, a serialized copy, and the weighted
+        # blocks. With prescheduling, a worker returned all of its tasks at
+        # once: on a 5,042-coefficient system with 192 directions and 8
+        # workers, this step peaked at 86 GB. One task per fork bounds each
+        # worker by one matrix, and the memory planner sizes the workers,
+        # charging a quarter of the parent's resident memory until a worker
+        # has been measured, since workers run only minor collections.
+        joint_dimension <- sum(dimensions)
+        direction_plan <- .cdrgam_memory_parallel_plan(
+            workers, count, workers=workers,
+            per_worker_bytes=3 * 6 * as.double(joint_dimension)^2,
+            fork_fraction=0.25, label='gaulss_hessian_directions'
+        )
         output <- suppressWarnings(.cdrgam_forked_lapply(
-            seq_len(count), evaluate, mc.cores=workers,
-            label='gaulss_hessian_directions'
+            seq_len(count), evaluate, mc.cores=direction_plan$workers,
+            mc.preschedule=FALSE, label='gaulss_hessian_directions'
         ))
         valid <- length(output) == count && all(vapply(
             output,
@@ -3818,7 +3833,7 @@
             logical(1)
         ))
         if (valid) {
-            attr(output, 'direction_workers') <- workers
+            attr(output, 'direction_workers') <- direction_plan$workers
             attr(output, 'design_cache_bytes') <- cache_bytes
             return(output)
         }
@@ -5681,7 +5696,8 @@
         'cores', 'gradient',
         'gradient_probes', 'gradient_workers', 'score_batch_size',
         'qncv_batch_size', 'warmup', 'efs_maxit',
-        'exact_inner_relative_tolerance', 'outer_hessian', 'laplace_hessian'
+        'exact_inner_relative_tolerance', 'outer_hessian', 'laplace_hessian',
+        'direction_endpoints'
     )
     unknown <- setdiff(names(sparse_control), allowed)
     if (length(unknown)) {
@@ -5855,6 +5871,15 @@
     } else match.arg(
         sparse_control$laplace_hessian, c('observed', 'expected')
     )
+    control$direction_endpoints <- if (
+            is.null(sparse_control$direction_endpoints)) TRUE else {
+        value <- sparse_control$direction_endpoints
+        if (!is.logical(value) || length(value) != 1L || is.na(value)) {
+            stop('sparse_control$direction_endpoints must be TRUE or FALSE',
+                call.=FALSE)
+        }
+        value
+    }
     if (qncv && identical(control$laplace_hessian, 'expected')) {
         stop('laplace_hessian="expected" applies to the REML criterion, not QNCV',
             call.=FALSE)
@@ -6010,6 +6035,24 @@
         }
         if (!is.null(polish$curvature)) outer_curvature <- polish$curvature
         outer_curvature$newton_polish <- polish$record
+        directions <- outer_curvature$negative_directions
+        if (isTRUE(control$direction_endpoints) &&
+                is.data.frame(directions) && any(directions$kind == 'single')) {
+            outer_curvature$negative_directions <-
+                .sparse_direction_endpoint_bounds(
+                    directions, as.numeric(result$optimization$par),
+                    rownames(outer_curvature$hessian),
+                    result$bounds$lower, result$bounds$upper,
+                    function(log_sp) result$evaluate(log_sp)$criterion,
+                    result$optimization$value, reporter=reporter
+                )
+            # The endpoint solves replace the evaluator's cached state, so
+            # the checkpoint is written again at the reported optimum.
+            result$finish_checkpoint(
+                result$evaluate(result$optimization$par, need_score=TRUE),
+                result$optimization
+            )
+        }
     }
     result$evaluate <- NULL
     result$finish_checkpoint <- NULL
@@ -7087,11 +7130,17 @@ summary.cdrgam_distributional_sparse <- function(
     } else sapply(first, function(dH) as.numeric(dH %*% adjoint))
     penalty_adjoint <- sapply(penalties, function(D) as.numeric(D %*% adjoint))
     # tr(Z dH_j Z dH_k). The dense path forms every G_j = Z dH_j with BLAS
-    # and takes all traces as one product of the vectorized G_j and G_k';
-    # it needs 8 p^2 (2 K + 1) bytes. The blocked path accumulates
-    # sum((Z[R, ] dH_j) * (dH_k[R, ] Z)) over row blocks R in less memory.
+    # and takes the traces as products of the vectorized G_j with a few
+    # transposed G_k' at a time, formed from the stored G_k; it needs
+    # 8 p^2 (K + chunk + 2) bytes beyond its inputs. Storing every G_k' as
+    # well doubled this: on a 5,042-coefficient system with 192 smoothing
+    # parameters the Hessian then peaked at 145 GB. The blocked path
+    # accumulates sum((Z[R, ] dH_j) * (dH_k[R, ] Z)) over row blocks R in
+    # less memory. Availability is measured here, after the likelihood
+    # directions are held, unless `memory_bytes` is given.
     trace_method <- match.arg(trace_method, c('auto', 'dense', 'blocked'))
-    dense_bytes <- 8 * p^2 * (2 * count + 1)
+    trace_chunk <- min(count, 8L)
+    dense_bytes <- 8 * p^2 * (count + trace_chunk + 2)
     if (identical(trace_method, 'auto')) {
         if (is.null(memory_bytes)) {
             memory_bytes <- .cdrgam_memory_availability()$available_bytes
@@ -7130,14 +7179,18 @@ summary.cdrgam_distributional_sparse <- function(
     } else if (identical(trace_method, 'dense')) {
         .cdrgam_with_blas_threads(blas_threads, {
             products <- matrix(0, p * p, count)
-            transposed <- matrix(0, p * p, count)
             for (k in seq_len(count)) {
-                product <- laplace_inverse %*% as.matrix(first[[k]])
-                products[, k] <- product
-                transposed[, k] <- t(product)
+                products[, k] <- laplace_inverse %*% as.matrix(first[[k]])
             }
-            rm(product)
-            traces <- crossprod(products, transposed)
+            traces <- matrix(0, count, count)
+            for (columns in split(seq_len(count),
+                    ceiling(seq_len(count) / trace_chunk))) {
+                transposed <- vapply(columns, function(k) {
+                    as.numeric(t(matrix(products[, k], p, p)))
+                }, numeric(p * p))
+                traces[, columns] <- crossprod(products, transposed)
+            }
+            rm(products, transposed)
             (traces + t(traces)) / 2
         })
     } else {
@@ -7154,7 +7207,17 @@ summary.cdrgam_distributional_sparse <- function(
                 sapply(left, as.numeric), sapply(right, as.numeric)
             )
         }
-        trace_workers <- max(1L, min(as.integer(workers), length(blocks)))
+        # Each block holds 2 K dense block_rows x p products and their
+        # vectorized copies. On a 2,522-coefficient system with 96 smoothing
+        # parameters, 8 workers raised the job's memory by 22 GB against the
+        # 3 GB those blocks need, so the workers are planned from measured
+        # memory like the likelihood directions.
+        trace_plan <- .cdrgam_memory_parallel_plan(
+            workers, length(blocks), workers=workers,
+            per_worker_bytes=4 * 8 * as.double(count) * block_rows * p,
+            fork_fraction=0.25, label='gaulss_hessian_traces'
+        )
+        trace_workers <- trace_plan$workers
         groups <- split(seq_along(blocks), rep_len(seq_len(trace_workers),
             length(blocks)))
         run_group <- function(group) {
@@ -7163,8 +7226,8 @@ summary.cdrgam_distributional_sparse <- function(
             )
         }
         parts <- if (trace_workers > 1L && .Platform$OS.type != 'windows') {
-            parallel::mclapply(groups, run_group, mc.cores=trace_workers,
-                mc.preschedule=FALSE)
+            .cdrgam_forked_lapply(groups, run_group, mc.cores=trace_workers,
+                mc.preschedule=FALSE, label='gaulss_hessian_traces')
         } else lapply(groups, run_group)
         failed <- vapply(parts, function(part) !is.matrix(part), logical(1))
         if (any(failed)) {
@@ -7348,12 +7411,20 @@ summary.cdrgam_distributional_sparse <- function(
         length(assembly$penalty_components)
     }, integer(1)))
     workers <- max(1L, as.integer(control$cores))
-    required_bytes <- 8 * p^2 + workers * 2 * count * block_rows * p * 8
+    # The least memory the Hessian needs: two dense inverses, the K
+    # likelihood-direction matrices it holds (up to 6 p^2 bytes each), and
+    # one blocked-trace worker's blocks. The dense traces and more workers
+    # are used only when more memory is available. The
+    # earlier estimate counted one inverse and the working blocks alone,
+    # 15 GB on a 5,042-coefficient system with 192 smoothing parameters
+    # whose Hessian took 145 GB.
+    required_bytes <- 2 * 8 * p^2 + 6 * p^2 * count +
+        4 * 8 * count * block_rows * p
     if (is.null(memory_bytes)) {
         memory_bytes <- .cdrgam_memory_availability()$available_bytes
     }
     if (identical(requested, 'auto') && length(memory_bytes) == 1L &&
-            is.finite(memory_bytes) && required_bytes > 0.5 * memory_bytes) {
+            is.finite(memory_bytes) && required_bytes > 0.75 * memory_bytes) {
         return(list(status='skipped_memory', required_bytes=required_bytes,
             available_bytes=memory_bytes))
     }
@@ -7365,7 +7436,7 @@ summary.cdrgam_distributional_sparse <- function(
     hessian <- tryCatch(
         .cdrgam_gaulss_outer_hessian(
             assemblies, solution, solution$sp, family, workers=workers,
-            block_rows=block_rows, memory_bytes=memory_bytes
+            block_rows=block_rows
         ),
         error=function(error) error
     )
@@ -7419,9 +7490,15 @@ summary.cdrgam_distributional_sparse <- function(
         positive_definite=positive_definite,
         predicted_decrease=newton$predicted_decrease,
         newton_step_max=newton$newton_step_max,
+        gradient=if (length(gradient) == count) {
+            stats::setNames(gradient, sp_names)
+        },
+        # With the outer gradient, each direction gets an improvement bound,
+        # so that diagnostics can report flat directions as notes.
         negative_directions=if (identical(positive_definite, FALSE)) {
             .sparse_negative_curvature_directions(
-                hessian, interior, sp_names, log_sp
+                hessian, interior, sp_names, log_sp,
+                gradient=if (length(gradient) == count) gradient
             )
         },
         seconds=seconds,

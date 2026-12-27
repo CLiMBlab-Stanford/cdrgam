@@ -2258,7 +2258,10 @@ prepare_cdrgam <- function(
 #'   smoothing parameters use the observed Hessian. Effective degrees of
 #'   freedom always use the observed Hessian. Checkpoints written with one
 #'   form do not resume under the other. QNCV has no Laplace term and rejects
-#'   `"expected"`. Its outer
+#'   `"expected"`. `direction_endpoints` (default `TRUE`, also accepted by the
+#'   Gaussian and generalized sparse solvers) measures the improvement bound
+#'   of each single negative-curvature direction of the outer Hessian; see
+#'   [fit_diagnostics()]. Its outer
 #'   optimizer applies the convergence test of mgcv's outer Newton method:
 #'   the largest projected score is at most 5 *
 #'   `optimizer_relative_tolerance` * |criterion| and the last accepted step
@@ -2339,8 +2342,14 @@ prepare_cdrgam <- function(
 #'   the inner fit stays below the trust-region improvements; after the
 #'   optimizer stops, `outer_hessian` controls the exact outer Hessian of
 #'   the criterion, which fills the curvature fields of [fit_diagnostics()]:
-#'   `"auto"` (the default) computes it when its dense inverse and trace
-#'   blocks fit in half of the available memory, `"always"` computes it
+#'   `"auto"` (the default) computes it when its least memory need fits in
+#'   three quarters of the available memory: two dense inverses, the
+#'   likelihood-direction matrices for every smoothing parameter, and the
+#'   working blocks of one blocked-trace worker, about 34 GB at 5,042
+#'   coefficients and 192 smoothing parameters. It uses the faster dense
+#'   traces, and more workers for the likelihood directions and blocked
+#'   traces, only when memory allows them.
+#'   `"always"` computes it
 #'   regardless, and `"never"` skips it. At 24,542 coefficients and 54
 #'   smoothing parameters it takes several hours on the CPU. When its traces
 #'   do not fit in memory as dense matrices, the Hessian uses a CUDA GPU if

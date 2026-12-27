@@ -35,6 +35,16 @@ downhill, until the predicted decrease is within this threshold. It
 reports the curvature at the final point and records the steps in
 \code{outer_curvature$newton_polish}. Negative curvature that mixes several
 smoothing parameters is reported as \code{indefinite_outer_hessian}.
+By default (\code{sparse_control$direction_endpoints = TRUE}), the
+\code{improvement_bound} of a single direction is measured: the larger
+decrease of the criterion when its smoothing parameter alone moves to
+either end of its log range, which costs two criterion evaluations per
+direction. This assumes that the criterion along that parameter has no
+interior dip deeper than both ends. Otherwise, and for mixed directions,
+the bound is the decrease of a quadratic model over the whole range,
+which overstates it when the criterion levels off. \code{bound_method}
+records which bound was used and \code{quadratic_bound} keeps the quadratic
+one.
 Directions whose \code{improvement_bound} is within the threshold are
 reported in a \code{flat_outer_directions} note instead: the criterion is
 flat along them, and their smoothing parameters are weakly identified. Such a

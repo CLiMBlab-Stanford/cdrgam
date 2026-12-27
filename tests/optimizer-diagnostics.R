@@ -148,3 +148,47 @@ stopifnot(
     grepl('below the practical threshold', certified$message, fixed=TRUE),
     !identical(uncertified$convergence, 0L)
 )
+
+# Endpoint bounds measure how far the criterion falls when the dominant
+# parameter of a single negative-curvature direction moves to either end of
+# its range. A criterion that levels off gets a small bound even where the
+# quadratic extrapolation is large; mixed directions, parameters without
+# bounds, and failed evaluations keep the quadratic bound.
+local({
+    names <- c('a', 'b', 'log_scale')
+    base <- c(a=-11, b=2, log_scale=0)
+    objective <- function(x) {
+        if (x[[2]] > 20) stop('failed solve')
+        if (x[[1]] < -20 && x[[2]] > 3) return(1e50)
+        0.3 * stats::plogis(x[[1]] + 9) - 0.5 * stats::plogis(x[[2]] - 4)
+    }
+    base_value <- objective(base)
+    directions <- data.frame(
+        eigenvalue=c(-0.01, -0.02, -0.03, -0.04),
+        kind=c('single', 'single', 'mixed', 'single'),
+        parameter=c('a', 'b', 'a', 'log_scale'),
+        loading=c(0.99, 0.95, 0.6, 0.97), log_sp=c(-11, 2, -11, NA),
+        gradient=c(0.1, 0.2, 0.3, 0.4),
+        improvement_bound=c(17.5, 35, 52.5, 70),
+        stringsAsFactors=FALSE
+    )
+    bounded <- cdrgam:::.sparse_direction_endpoint_bounds(
+        directions, base, names, c(-25, -25), c(25, 25), objective,
+        base_value
+    )
+    expected_a <- base_value - min(objective(c(-25, 2, 0)),
+        objective(c(25, 2, 0)))
+    invalid <- cdrgam:::.sparse_direction_endpoint_bounds(
+        directions[1, ], c(a=-11, b=4, log_scale=0), names, c(-25, -25),
+        c(25, 25), objective, objective(c(-11, 4, 0))
+    )
+    stopifnot(identical(invalid$bound_method, 'quadratic'))
+    stopifnot(
+        identical(bounded$bound_method,
+            c('endpoints', 'quadratic', 'quadratic', 'quadratic')),
+        abs(bounded$improvement_bound[[1]] - max(0, expected_a)) < 1e-12,
+        bounded$improvement_bound[[1]] < 0.05,
+        identical(bounded$improvement_bound[2:4], c(35, 52.5, 70)),
+        identical(bounded$quadratic_bound, directions$improvement_bound)
+    )
+})

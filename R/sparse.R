@@ -3204,6 +3204,7 @@
             'boundary_action', 'boundary_log_sp',
             'boundary_edf_tolerance', 'boundary_curvature_tolerance',
             'boundary_hessian_log_sp', 'boundary_profile',
+            'direction_endpoints',
             'boundary_profile_level', 'boundary_sensitivity',
             'final_newton', 'newton_max_steps', 'newton_tolerance'
         )
@@ -3395,6 +3396,7 @@
         'boundary_hessian_log_sp', 8
     )
     boundary_profile <- logical_control('boundary_profile', TRUE)
+    direction_endpoints <- logical_control('direction_endpoints', TRUE)
     boundary_sensitivity <- logical_control('boundary_sensitivity', FALSE)
     boundary_profile_level <- if (is.null(control('boundary_profile_level'))) {
         0.95
@@ -5830,6 +5832,14 @@
             gradient=if (!is.null(analytic) && !gcv) analytic_gradient
         )
     } else NULL
+    if (!gcv && direction_endpoints) {
+        hessian_negative_directions <- .sparse_direction_endpoint_bounds(
+            hessian_negative_directions, log(solution$sp), sp_names,
+            lower_bound, upper_bound,
+            function(log_sp) evaluate(log_sp, record=FALSE),
+            solution$criterion, reporter=reporter
+        )
+    }
     boundary_tolerance <- 1e-6
     lower_boundary <- which(
         optimization$par - lower_bound <= boundary_tolerance
@@ -6354,7 +6364,8 @@
         'optimizer_gradient_tolerance', 'optimizer_trust_radius', 'cores',
         'score_workers', 'score_batch_size', 'finite_difference_step',
         'gradient', 'hessian', 'hessian_step', 'boundary_curvature_tolerance',
-        'boundary_hessian_log_sp', 'boundary_profile', 'boundary_profile_level'
+        'boundary_hessian_log_sp', 'boundary_profile', 'boundary_profile_level',
+        'direction_endpoints'
     )
     unknown <- setdiff(names(sparse_control), allowed_control)
     if (length(unknown)) {
@@ -6386,6 +6397,7 @@
     boundary_curvature_tolerance <- control('boundary_curvature_tolerance', 0.05)
     boundary_hessian_log_sp <- control('boundary_hessian_log_sp', 8)
     boundary_profile <- isTRUE(control('boundary_profile', TRUE))
+    direction_endpoints <- isTRUE(control('direction_endpoints', TRUE))
     boundary_profile_level <- control('boundary_profile_level', 0.95)
     if (!is.numeric(hessian_step) || length(hessian_step) != 1L ||
             !is.finite(hessian_step) || hessian_step <= 0 ||
@@ -6570,7 +6582,8 @@
             log_sp_threshold=boundary_hessian_log_sp,
             profile=boundary_profile,
             profile_level=boundary_profile_level,
-            reporter=reporter
+            reporter=reporter,
+            direction_endpoints=direction_endpoints
         )
         curvature$hessian_evaluations <- differenced$evaluations
         if (identical(curvature$hessian_positive_definite, FALSE)) {
@@ -6919,7 +6932,8 @@ logLik.cdrgam_sparse <- function(object, ...) {
         log_sp_threshold=8,
         profile=TRUE,
         profile_level=0.95,
-        reporter=NULL
+        reporter=NULL,
+        direction_endpoints=TRUE
 ) {
     hessian <- (criterion_hessian + t(criterion_hessian)) / 4
     penalty_count <- length(log_sp)
@@ -7008,10 +7022,18 @@ logLik.cdrgam_sparse <- function(object, ...) {
         } else NA_real_,
         hessian_boundary=boundary,
         hessian_negative_directions=if (identical(positive_definite, FALSE)) {
-            .sparse_negative_curvature_directions(
+            directions <- .sparse_negative_curvature_directions(
                 hessian, interior, parameter_names, log_sp,
                 gradient=if (length(gradient) == nrow(hessian)) gradient
             )
+            if (direction_endpoints) {
+                directions <- .sparse_direction_endpoint_bounds(
+                    directions, c(log_sp, extra), parameter_names,
+                    rep.int(-25, penalty_count), rep.int(25, penalty_count),
+                    objective, base_value, reporter=reporter
+                )
+            }
+            directions
         } else NULL,
         predicted_decrease=newton$predicted_decrease,
         predicted_decrease_floor=newton$predicted_decrease_floor,
@@ -7095,6 +7117,65 @@ logLik.cdrgam_sparse <- function(object, ...) {
         )
     })
     do.call(rbind, rows)
+}
+
+# Replaces the quadratic improvement bound of each "single" negative-curvature
+# direction with a measured one. The quadratic bound extrapolates the local
+# slope and curvature across the whole log smoothing-parameter range, but the
+# REML criterion levels off as a smoothing parameter goes to either end of its
+# range, where the term becomes fully penalized or effectively unpenalized.
+# This helper evaluates `objective` with the direction's dominant parameter
+# alone moved to `lower` and to `upper`, and records the larger decrease from
+# `base_value`. It assumes that the criterion along that parameter has no
+# interior dip deeper than both ends. Directions dominated by a parameter
+# without bounds (such as a profiled log scale), mixed directions, and failed
+# evaluations keep the quadratic bound. Columns `quadratic_bound`,
+# `lower_value`, `upper_value`, and `bound_method` record the evidence.
+.sparse_direction_endpoint_bounds <- function(
+        directions, parameters, parameter_names, lower, upper, objective,
+        base_value, reporter=NULL
+) {
+    if (!is.data.frame(directions) || !nrow(directions) ||
+            !is.function(objective) || !is.finite(base_value)) {
+        return(directions)
+    }
+    directions$quadratic_bound <- directions$improvement_bound
+    directions$lower_value <- NA_real_
+    directions$upper_value <- NA_real_
+    directions$bound_method <- 'quadratic'
+    evaluate <- function(values) {
+        value <- tryCatch(as.numeric(objective(values))[1L],
+            error=function(error) NA_real_)
+        # Solvers return a huge criterion, not an error, for an invalid fit.
+        if (length(value) == 1L && is.finite(value) &&
+                abs(value) < 1e30) value else NA_real_
+    }
+    for (row in which(directions$kind == 'single')) {
+        index <- match(directions$parameter[[row]], parameter_names)
+        if (is.na(index) || index > length(lower) || index > length(upper)) {
+            next
+        }
+        ends <- c(lower[[index]], upper[[index]])
+        values <- vapply(ends, function(end) {
+            if (abs(parameters[[index]] - end) <= 1e-6) return(base_value)
+            moved <- parameters
+            moved[[index]] <- end
+            evaluate(moved)
+        }, numeric(1))
+        if (any(!is.finite(values))) next
+        directions$lower_value[[row]] <- values[[1L]]
+        directions$upper_value[[row]] <- values[[2L]]
+        directions$improvement_bound[[row]] <- max(0, base_value - min(values))
+        directions$bound_method[[row]] <- 'endpoints'
+        if (!is.null(reporter)) reporter$emit(
+            1L, event='negative direction endpoints',
+            parameter=directions$parameter[[row]],
+            lower_decrease=format(base_value - values[[1L]], digits=5),
+            upper_decrease=format(base_value - values[[2L]], digits=5),
+            quadratic_bound=format(directions$quadratic_bound[[row]], digits=5)
+        )
+    }
+    directions
 }
 
 # Words the warning for a non-positive-definite outer Hessian according to

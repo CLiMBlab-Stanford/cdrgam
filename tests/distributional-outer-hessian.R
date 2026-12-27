@@ -357,3 +357,25 @@ skipped <- cdrgam(
 )
 stopifnot(identical(skipped$distributional$outer_curvature$status,
     'not_requested'))
+
+# The curvature summary keeps the outer gradient, and every negative-curvature
+# direction it reports has a finite improvement bound, so diagnostics can
+# separate flat directions from missed optima.
+for (point in list(log_sp, log_sp + c(-3, 2, -1, 1))) {
+    solution <- solve_at(point)
+    solution$sp <- exp(point)
+    gradient <- cdrgam:::.cdrgam_gaulss_sparse_score(
+        assemblies, solution, exp(point), family
+    )
+    curvature <- cdrgam:::.cdrgam_gaulss_outer_curvature(
+        assemblies, solution, family,
+        list(gradient=gradient, value=0),
+        list(outer_hessian='always', cores=1L)
+    )
+    stopifnot(
+        identical(curvature$status, 'computed'),
+        max(abs(unname(curvature$gradient) - gradient)) == 0,
+        is.null(curvature$negative_directions) ||
+            all(is.finite(curvature$negative_directions$improvement_bound))
+    )
+}

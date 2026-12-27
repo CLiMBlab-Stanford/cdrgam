@@ -26,6 +26,16 @@
 #'   reports the curvature at the final point and records the steps in
 #'   `outer_curvature$newton_polish`. Negative curvature that mixes several
 #'   smoothing parameters is reported as `indefinite_outer_hessian`.
+#'   By default (`sparse_control$direction_endpoints = TRUE`), the
+#'   `improvement_bound` of a single direction is measured: the larger
+#'   decrease of the criterion when its smoothing parameter alone moves to
+#'   either end of its log range, which costs two criterion evaluations per
+#'   direction. This assumes that the criterion along that parameter has no
+#'   interior dip deeper than both ends. Otherwise, and for mixed directions,
+#'   the bound is the decrease of a quadratic model over the whole range,
+#'   which overstates it when the criterion levels off. `bound_method`
+#'   records which bound was used and `quadratic_bound` keeps the quadratic
+#'   one.
 #'   Directions whose `improvement_bound` is within the threshold are
 #'   reported in a `flat_outer_directions` note instead: the criterion is
 #'   flat along them, and their smoothing parameters are weakly identified. Such a

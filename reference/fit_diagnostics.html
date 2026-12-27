@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.7</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.8</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -77,6 +77,16 @@ downhill, until the predicted decrease is within this threshold. It
 reports the curvature at the final point and records the steps in
 <code>outer_curvature$newton_polish</code>. Negative curvature that mixes several
 smoothing parameters is reported as <code>indefinite_outer_hessian</code>.
+By default (<code>sparse_control$direction_endpoints = TRUE</code>), the
+<code>improvement_bound</code> of a single direction is measured: the larger
+decrease of the criterion when its smoothing parameter alone moves to
+either end of its log range, which costs two criterion evaluations per
+direction. This assumes that the criterion along that parameter has no
+interior dip deeper than both ends. Otherwise, and for mixed directions,
+the bound is the decrease of a quadratic model over the whole range,
+which overstates it when the criterion levels off. <code>bound_method</code>
+records which bound was used and <code>quadratic_bound</code> keeps the quadratic
+one.
 Directions whose <code>improvement_bound</code> is within the threshold are
 reported in a <code>flat_outer_directions</code> note instead: the criterion is
 flat along them, and their smoothing parameters are weakly identified. Such a

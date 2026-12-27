@@ -189,19 +189,23 @@ cdrgam(
   derivatives with respect to the smoothing parameters use the observed
   Hessian. Effective degrees of freedom always use the observed Hessian.
   Checkpoints written with one form do not resume under the other. QNCV
-  has no Laplace term and rejects `"expected"`. Its outer optimizer
-  applies the convergence test of mgcv's outer Newton method: the
-  largest projected score is at most 5 \* `optimizer_relative_tolerance`
-  \* \|criterion\| and the last accepted step changed the criterion by
-  at most `optimizer_relative_tolerance` \* \|criterion\|.
-  `optimizer_relative_tolerance` defaults to mgcv's `conv.tol`, `1e-6`.
-  Supplying `optimizer_gradient_tolerance` replaces this test with an
-  absolute bound on the largest projected score. Its `gradient` may be
-  `"auto"` (the default), `"exact"`, or `"hybrid"`. Automatic selection
-  uses exact scores for small joint systems and a deterministic
-  matrix-free stochastic warm-up followed by exact-score refinement for
-  large systems. QNCV resolves `"auto"` to `"exact"` and rejects
-  `"hybrid"` because its analytic score is evaluated in streamed
+  has no Laplace term and rejects `"expected"`. `direction_endpoints`
+  (default `TRUE`, also accepted by the Gaussian and generalized sparse
+  solvers) measures the improvement bound of each single
+  negative-curvature direction of the outer Hessian; see
+  [`fit_diagnostics()`](https://climblab.org/cdrgam/reference/fit_diagnostics.md).
+  Its outer optimizer applies the convergence test of mgcv's outer
+  Newton method: the largest projected score is at most 5 \*
+  `optimizer_relative_tolerance` \* \|criterion\| and the last accepted
+  step changed the criterion by at most `optimizer_relative_tolerance`
+  \* \|criterion\|. `optimizer_relative_tolerance` defaults to mgcv's
+  `conv.tol`, `1e-6`. Supplying `optimizer_gradient_tolerance` replaces
+  this test with an absolute bound on the largest projected score. Its
+  `gradient` may be `"auto"` (the default), `"exact"`, or `"hybrid"`.
+  Automatic selection uses exact scores for small joint systems and a
+  deterministic matrix-free stochastic warm-up followed by exact-score
+  refinement for large systems. QNCV resolves `"auto"` to `"exact"` and
+  rejects `"hybrid"` because its analytic score is evaluated in streamed
   response batches. `inner_relative_tolerance` defaults to `1e-8` and
   accepts a conditional solve when both the actual and locally predicted
   objective reductions, divided by one plus the objective magnitude,
@@ -269,8 +273,13 @@ cdrgam(
   exact outer Hessian of the criterion, which fills the curvature fields
   of
   [`fit_diagnostics()`](https://climblab.org/cdrgam/reference/fit_diagnostics.md):
-  `"auto"` (the default) computes it when its dense inverse and trace
-  blocks fit in half of the available memory, `"always"` computes it
+  `"auto"` (the default) computes it when its least memory need fits in
+  three quarters of the available memory: two dense inverses, the
+  likelihood-direction matrices for every smoothing parameter, and the
+  working blocks of one blocked-trace worker, about 34 GB at 5,042
+  coefficients and 192 smoothing parameters. It uses the faster dense
+  traces, and more workers for the likelihood directions and blocked
+  traces, only when memory allows them. `"always"` computes it
   regardless, and `"never"` skips it. At 24,542 coefficients and 54
   smoothing parameters it takes several hours on the CPU. When its
   traces do not fit in memory as dense matrices, the Hessian uses a CUDA

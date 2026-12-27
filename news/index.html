@@ -7,7 +7,7 @@
 
     <a class="navbar-brand me-2" href="../index.html">cdrgam</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.7</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Released version">0.6.8</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -32,6 +32,13 @@
       <small>Source: <a href="https://github.com/CLiMBlab-Stanford/cdrgam/blob/dev/NEWS.md" class="external-link"><code>NEWS.md</code></a></small>
     </div>
 
+    <div class="section level2">
+<h2 class="pkg-version" data-toc-text="0.6.8" id="cdrgam-068">cdrgam 0.6.8<a class="anchor" aria-label="anchor" href="#cdrgam-068"></a></h2>
+<ul><li>The improvement bound of each negative-curvature direction that lies along one smoothing parameter is measured: the larger decrease of the criterion when that parameter alone moves to either end of its log range. The previous bound extrapolated a quadratic model across the whole range, which overstated it because the criterion levels off there. It costs two criterion evaluations per direction, applies to Gaussian, generalized, and gaulss fits, and is disabled with <code>sparse_control$direction_endpoints = FALSE</code>. Directions with a small measured bound are reported as <code>flat_outer_directions</code> notes. On eight Dundee gaulss fits that had warnings, every such direction measured as flat (largest decrease 0.06), and four fits that had warned ended without one. Gaulss curvature records now keep the outer gradient.</li>
+<li>The exact gaulss outer Hessian uses less memory. The dense traces keep one copy of each product instead of two, the likelihood-direction and blocked-trace workers are sized from measured memory, and each likelihood-direction worker handles one direction at a time. On a system with 2,522 coefficients and 96 smoothing parameters, the peak fell from 32 GB to 23 GB with dense traces and from 33 GB to 30 GB with blocked traces, and the Hessian took 347 s instead of 538 s and 608 s instead of 1,099 s, with identical values. With 5,042 coefficients and 192 smoothing parameters, the old dense traces alone needed 78 GB, and the Hessian peaked at 145 GB.</li>
+<li>
+<code>outer_hessian = "auto"</code> now estimates the least memory the Hessian needs, including the likelihood-direction matrices it holds, and computes it when that fits in three quarters of the available memory. The old estimate, 15 GB for the 145 GB Hessian above, omitted those matrices and the dense traces, so large fits ran out of memory.</li>
+</ul></div>
     <div class="section level2">
 <h2 class="pkg-version" data-toc-text="0.6.7" id="cdrgam-067">cdrgam 0.6.7<a class="anchor" aria-label="anchor" href="#cdrgam-067"></a></h2>
 <ul><li>The gaulss REML criterion uses the expected information in its Laplace term by default. <code>sparse_control$laplace_hessian = "observed"</code> restores the observed information, as in mgcv and earlier releases. On Dundee reading-time models where penalty-supported terms made the observed Hessian nearly singular (condition number about 2e10), six fits that ended with outer scores of 2e3 to 1.4e6 converged with scores of 0.07 to 2.8 under the expected form, and validation log-likelihood rose in each. Mean predictions and training deviance were essentially unchanged. The coefficient estimates at given smoothing parameters, their sensitivities, and effective degrees of freedom still use the observed Hessian. Checkpoints from earlier releases resume only with <code>laplace_hessian = "observed"</code>.</li>
